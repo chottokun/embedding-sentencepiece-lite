@@ -16,7 +16,7 @@ API は一切呼ばない (HF_HUB_OFFLINE=1 でもそのまま動作する)。
 import ctypes
 import json
 import os
-from typing import List, Union
+from typing import List, Optional, Union
 import numpy as np
 import onnxruntime as ort
 import sentencepiece_lite as spl
@@ -41,6 +41,7 @@ DEFAULT_CONFIG = {
     "gpu_precision": "fp16",   # "fp16" (CC>=7.0でFP16選択) | "fp32" (GPUでもFP32固定)
     "allow_fp16": True,
     "fp16_cos_threshold": 0.995,
+    "max_seq_length": 8192,
 }
 
 # モデルサイズ別の埋め込み次元数フォールバックマップ (ruri-v3 用)
@@ -49,7 +50,16 @@ MODEL_DIMS = {"30m": 256, "70m": 384, "130m": 512, "310m": 768}
 def get_cuda_compute_capability() -> float:
     """CUDA ドライバ経由で GPU の Compute Capability を取得 (PyTorch 完全不要)"""
     try:
-        cuda = ctypes.CDLL("nvcuda.dll") if os.name == "nt" else ctypes.CDLL("libcuda.so")
+        lib_names = ("nvcuda.dll",) if os.name == "nt" else ("libcuda.so.1", "libcuda.so")
+        cuda = None
+        for name in lib_names:
+            try:
+                cuda = ctypes.CDLL(name)
+                break
+            except OSError:
+                continue
+        if cuda is None:
+            return 0.0
         if cuda.cuInit(0) != 0:
             return 0.0
         device = ctypes.c_int()
@@ -117,7 +127,8 @@ class RuriV3Lite:
         model_dir: str = None,
         force_fp32: bool = False,
         force_fp16: bool = False,
-        device: str = "auto"  # "auto", "cuda", "cpu"
+        device: str = "auto",  # "auto", "cuda", "cpu"
+        max_seq_length: Optional[int] = None,
     ):
         """
         初期化:
@@ -131,6 +142,10 @@ class RuriV3Lite:
         self.pad_id = int(self.config["pad_id"])
         self.add_bos = bool(self.config["add_bos"])
         self.add_eos = bool(self.config["add_eos"])
+        self.model_max_seq_length = int(self.config.get("max_seq_length", 8192))
+        self.max_seq_length = self.model_max_seq_length
+        if max_seq_length is not None:
+            self.max_seq_length = self._resolve_max_length(max_seq_length)
         self.allow_fp16 = bool(self.config.get("allow_fp16", True)) and (
             self.config.get("gpu_precision", "fp16") == "fp16"
         )
@@ -231,10 +246,23 @@ class RuriV3Lite:
         else:
             self.embedding_dim = MODEL_DIMS.get(model_size, 256)
 
+    def _resolve_max_length(self, max_length: Optional[int]) -> int:
+        """max_length を検証し、モデル上限 (self.model_max_seq_length) 内に解決する。"""
+        value = int(self.max_seq_length if max_length is None else max_length)
+        if value <= 0:
+            raise ValueError(f"max_length は正の整数を指定してください: {value}")
+        if value > self.model_max_seq_length:
+            print(
+                f"[RuriV3Lite] 警告: max_length={value} がモデル上限 "
+                f"({self.model_max_seq_length}) を超えているため {self.model_max_seq_length} に制限します"
+            )
+            return self.model_max_seq_length
+        return value
+
     def encode(
         self,
         texts: Union[str, List[str]],
-        max_length: int = 512,
+        max_length: Optional[int] = None,
         batch_size: int = 64,
         normalize_embeddings: bool = True
     ) -> np.ndarray:
@@ -243,7 +271,7 @@ class RuriV3Lite:
 
         Args:
             texts: 単一文字列または文字列のリスト
-            max_length: 最大トークン長 (BOS/EOS含む)
+            max_length: 最大トークン長 (BOS/EOS含む。None の場合は self.max_seq_length、ruri-v3 既定は 8192)
             batch_size: バッチサイズ
             normalize_embeddings: True の場合 L2 正規化を実行 (コサイン類似度用)
 
@@ -260,25 +288,34 @@ class RuriV3Lite:
         if pooling != "mean":
             raise ValueError(f"未対応のプーリング方式です: {pooling}")
 
+        effective_max_length = self._resolve_max_length(max_length)
         reserve = (1 if self.add_bos else 0) + (1 if self.add_eos else 0)
-        all_embeddings = []
 
-        for i in range(0, len(texts), batch_size):
-            batch_texts = texts[i:i + batch_size]
+        # CPU 上で全件を sentencepiece_lite により高速トークナイズ
+        tokenized = []
+        for text in texts:
+            tokens = self.tokenizer.encode(text)
+            # BOS/EOS の付与は lite_config.json の設定に従う (モデル側定義が正)
+            clipped_tokens = tokens[:max(0, effective_max_length - reserve)]
+            ids = ([self.bos_id] if self.add_bos else []) + clipped_tokens + ([self.eos_id] if self.add_eos else [])
+            tokenized.append(ids)
 
-            # CPU 上で sentencepiece_lite による高速トークナイズ
-            batch_ids = []
-            for text in batch_texts:
-                tokens = self.tokenizer.encode(text)
-                # BOS/EOS の付与は lite_config.json の設定に従う (モデル側定義が正)
-                clipped_tokens = tokens[:max(0, max_length - reserve)]
-                ids = ([self.bos_id] if self.add_bos else []) + clipped_tokens + ([self.eos_id] if self.add_eos else [])
-                batch_ids.append(ids)
+        # 長文・短文混在時の過剰パディングを防ぐため、バッチ数を超える場合は長さ降順にソート
+        if len(tokenized) > batch_size:
+            order = sorted(range(len(tokenized)), key=lambda idx: len(tokenized[idx]), reverse=True)
+        else:
+            order = list(range(len(tokenized)))
+
+        result = np.empty((len(texts), self.embedding_dim), dtype=np.float32)
+
+        for i in range(0, len(order), batch_size):
+            batch_indices = order[i:i + batch_size]
+            batch_ids = [tokenized[idx] for idx in batch_indices]
 
             seq_len = max(len(ids) for ids in batch_ids)
             # pad_id でパディング初期化
-            input_ids = np.full((len(batch_texts), seq_len), fill_value=self.pad_id, dtype=np.int64)
-            attention_mask = np.zeros((len(batch_texts), seq_len), dtype=np.int64)
+            input_ids = np.full((len(batch_ids), seq_len), fill_value=self.pad_id, dtype=np.int64)
+            attention_mask = np.zeros((len(batch_ids), seq_len), dtype=np.int64)
 
             for b_idx, ids in enumerate(batch_ids):
                 input_ids[b_idx, :len(ids)] = ids
@@ -302,9 +339,9 @@ class RuriV3Lite:
                 norms = np.linalg.norm(mean_pooled, axis=1, keepdims=True)
                 mean_pooled = mean_pooled / np.clip(norms, a_min=1e-12, a_max=None)
 
-            all_embeddings.append(mean_pooled)
+            result[batch_indices] = mean_pooled
 
-        return np.vstack(all_embeddings)
+        return result
 
     @staticmethod
     def _apply_prefix(texts: Union[str, List[str]], prefix: str) -> Union[str, List[str]]:

@@ -50,10 +50,18 @@ def run_tests():
     assert_test("max_length=128 での超長文トランケーション成功", len(res_long) == 2)
     assert_test("スコアが NaN や Inf でない", not np.isnan(res_long[0]["score"]) and not np.isinf(res_long[0]["score"]))
 
-    # Test 4: 多様な max_length (16, 64, 512, 1024)
-    for ml in [16, 64, 512, 1024]:
+    # Test 4: デフォルト max_length=2048 確認および多様な max_length (16, 64, 512, 1024, 2048)
+    assert_test("デフォルト max_length が 2048 である", lite.max_length == 2048)
+    for ml in [16, 64, 512, 1024, 2048]:
         res_ml = lite.rerank("クエリ", ["テスト文書1", "テスト文書2"], max_length=ml)
         assert_test(f"max_length={ml} 正常動作", len(res_ml) == 2)
+
+    # Test 4.5: インスタンス初期化・属性変更による個別 max_length 設定
+    lite_custom = RuriV3RerankerLite(model_dir=MODEL_DIR, device="cpu", max_length=256)
+    assert_test("コンストラクタ max_length=256 設定反映", lite_custom.max_length == 256)
+    lite_custom.max_length = 1024
+    res_custom = lite_custom.rerank("クエリ", ["テスト文書1", "テスト文書2"])
+    assert_test("属性変更 max_length=1024 正常動作", len(res_custom) == 2)
 
     # Test 5: 特殊文字・Unicode・絵文字・制御コード
     print("\n--- Test 3: 特殊文字・絵文字・制御コード ---")

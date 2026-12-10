@@ -3,6 +3,7 @@ PyTorch / Transformers は完全不要。
 依存パッケージ: sentencepiece_lite, onnxruntime / onnxruntime-gpu, numpy, huggingface_hub
 """
 import ctypes
+import json
 import os
 import gzip
 import shutil
@@ -17,10 +18,37 @@ BOS_ID = 1   # <s>
 EOS_ID = 2   # </s>
 PAD_ID = 3   # <pad>
 
+DEFAULT_MAX_LENGTH = 2048
+MAX_MODEL_LENGTH = 8192
+
+DEFAULT_CONFIG = {
+    "bos_id": BOS_ID,
+    "eos_id": EOS_ID,
+    "pad_id": PAD_ID,
+    "default_max_length": DEFAULT_MAX_LENGTH,
+    "max_seq_length": MAX_MODEL_LENGTH,
+}
+
+
+def _local_search_dirs(model_dir: Optional[str] = None) -> List[str]:
+    """モデルファイルのローカル探索先: 明示指定があればそのディレクトリのみ、未指定ならローダー自身のディレクトリ"""
+    if model_dir:
+        return [model_dir]
+    return [os.path.dirname(os.path.abspath(__file__))]
+
 def get_cuda_compute_capability() -> float:
     """CUDA ドライバ経由で GPU の Compute Capability を取得 (PyTorch 完全不要)"""
     try:
-        cuda = ctypes.CDLL("nvcuda.dll") if os.name == "nt" else ctypes.CDLL("libcuda.so")
+        lib_names = ("nvcuda.dll",) if os.name == "nt" else ("libcuda.so.1", "libcuda.so")
+        cuda = None
+        for name in lib_names:
+            try:
+                cuda = ctypes.CDLL(name)
+                break
+            except OSError:
+                continue
+        if cuda is None:
+            return 0.0
         if cuda.cuInit(0) != 0:
             return 0.0
         device = ctypes.c_int()
@@ -46,7 +74,32 @@ def _sigmoid(x: np.ndarray) -> np.ndarray:
     )
 
 class RuriV3RerankerLite:
-    """ruri-v3-reranker-310m 超軽量リランカー推論クラス (Zero-Torch)"""
+    """ruri-v3-reranker-310m 超軽量リランカー推論クラス (Zero-Torch / lite_config.json 対応)"""
+
+    @staticmethod
+    def _find_local(model_dir: Optional[str], filename: str) -> Optional[str]:
+        """ローカル探索先からファイルを探し、存在すればそのパスを返す (Hub は呼ばない)"""
+        for d in _local_search_dirs(model_dir):
+            candidate = os.path.join(d, filename)
+            if os.path.isfile(candidate):
+                return candidate
+        return None
+
+    def _load_config(self, repo_id: str, model_dir: Optional[str]) -> dict:
+        """lite_config.json を読み込み、DEFAULT_CONFIG とマージして返す"""
+        config = dict(DEFAULT_CONFIG)
+        cfg_path = self._find_local(model_dir, "lite_config.json")
+        if cfg_path is None and not (model_dir and os.path.exists(model_dir)):
+            try:
+                cfg_path = hf_hub_download(repo_id=repo_id, filename="lite_config.json")
+            except Exception:
+                cfg_path = None
+        if cfg_path:
+            with open(cfg_path, encoding="utf-8") as f:
+                loaded = json.load(f)
+            config.update({k: v for k, v in loaded.items() if v is not None})
+            print(f"[RuriV3RerankerLite] lite_config.json を読み込みました: {cfg_path}")
+        return config
 
     @staticmethod
     def _resolve_model_path(repo_id: str, model_dir: Optional[str], filename: str) -> str:
@@ -80,7 +133,8 @@ class RuriV3RerankerLite:
         model_dir: Optional[str] = None,
         force_fp32: bool = False,
         precision: str = "auto",  # "auto", "fp32", "fp16", "int8", "int8_full"
-        device: str = "auto"  # "auto", "cuda", "cpu"
+        device: str = "auto",  # "auto", "cuda", "cpu"
+        max_length: Optional[int] = None,
     ):
         """
         初期化:
@@ -99,7 +153,21 @@ class RuriV3RerankerLite:
                 - "int8_full": INT8 線形層+語彙テーブル完全量子化 (約 301 MB / Gzip配信 202MB, 極小・高精度)
                 - "pruned_16l": 16層剪定 INT8 モデル (約 220 MB / Gzip配信 178MB, 最速・超軽量)
             device: "auto", "cuda", "cpu"
+            max_length: インスタンス既定の最大シーケンス長 (未指定時は lite_config.json の default_max_length または 2048、上限 max_seq_length=8192)
         """
+        self.config = self._load_config(repo_id, model_dir)
+        self.bos_id = int(self.config["bos_id"])
+        self.eos_id = int(self.config["eos_id"])
+        self.pad_id = int(self.config["pad_id"])
+        self.model_max_length = int(self.config.get("max_seq_length", MAX_MODEL_LENGTH))
+        config_default = min(
+            int(self.config.get("default_max_length", DEFAULT_MAX_LENGTH)),
+            self.model_max_length,
+        )
+        self.max_length = config_default
+        if max_length is not None:
+            self.max_length = self._resolve_max_length(max_length)
+
         available_providers = ort.get_available_providers()
         want_cuda = (device == "cuda") or (device == "auto" and "CUDAExecutionProvider" in available_providers)
 
@@ -192,6 +260,19 @@ class RuriV3RerankerLite:
             self.session = ort.InferenceSession(model_path, sess_options, providers=["CPUExecutionProvider"])
             print("[RuriV3RerankerLite] InferenceSession 初期化完了 (プロバイダ: CPUExecutionProvider)")
 
+    def _resolve_max_length(self, max_length: Optional[int]) -> int:
+        """max_length を検証し、モデル上限 (self.model_max_length) 内に解決する。"""
+        value = int(self.max_length if max_length is None else max_length)
+        if value <= 0:
+            raise ValueError(f"max_length は正の整数を指定してください: {value}")
+        if value > self.model_max_length:
+            print(
+                f"[RuriV3RerankerLite] 警告: max_length={value} がモデル上限 "
+                f"({self.model_max_length}) を超えているため {self.model_max_length} に制限します"
+            )
+            return self.model_max_length
+        return value
+
     def _tokenize_pair(self, query: str, document: str, max_length: int) -> List[int]:
         """
         クエリとドキュメントのペアを ModernBERT ペア形式にエンコードします。
@@ -215,14 +296,14 @@ class RuriV3RerankerLite:
             max_d_len = available_len - len(q_tokens)
             d_tokens = d_tokens[:max_d_len]
 
-        return [BOS_ID] + q_tokens + [EOS_ID] + [BOS_ID] + d_tokens + [EOS_ID]
+        return [self.bos_id] + q_tokens + [self.eos_id] + [self.bos_id] + d_tokens + [self.eos_id]
 
     def score(
         self,
         pairs: List[Tuple[str, str]],
         batch_size: int = 32,
         normalize: bool = True,
-        max_length: int = 512
+        max_length: Optional[int] = None,
     ) -> np.ndarray:
         """
         (query, document) ペアのリストに対してリランキングスコアを算出します。
@@ -232,7 +313,7 @@ class RuriV3RerankerLite:
             batch_size: バッチサイズ
             normalize: True の場合、Sigmoid を適用して 0.0〜1.0 の確率スコアを返します。
                        False の場合、生の logits (未正規化スコア) を返します。
-            max_length: 最大シーケンス長 (デフォルト: 512, 最大 8192 まで対応)
+            max_length: 最大シーケンス長 (デフォルト: インスタンス設定値 [初期値 2048]、最大 8192 まで対応)
 
         Returns:
             np.ndarray: shape (len(pairs),) の 1次元浮動小数点配列
@@ -240,21 +321,30 @@ class RuriV3RerankerLite:
         if not pairs:
             return np.empty((0,), dtype=np.float32)
 
-        all_scores = []
+        effective_max_length = self._resolve_max_length(max_length)
 
-        for i in range(0, len(pairs), batch_size):
-            batch_pairs = pairs[i:i + batch_size]
+        # 1. CPU 上で全ペアを sentencepiece_lite により高速トークナイズ
+        tokenized = [
+            self._tokenize_pair(q, d, max_length=effective_max_length)
+            for q, d in pairs
+        ]
 
-            # 1. CPU 上で sentencepiece_lite による高速ペアトークナイズ
-            batch_ids = [
-                self._tokenize_pair(q, d, max_length=max_length)
-                for q, d in batch_pairs
-            ]
+        # 長文・短文混在時の過剰パディングを防ぐため、バッチ数を超える場合は長さ降順にソート
+        if len(tokenized) > batch_size:
+            order = sorted(range(len(tokenized)), key=lambda idx: len(tokenized[idx]), reverse=True)
+        else:
+            order = list(range(len(tokenized)))
+
+        result = np.empty((len(pairs),), dtype=np.float32)
+
+        for i in range(0, len(order), batch_size):
+            batch_indices = order[i:i + batch_size]
+            batch_ids = [tokenized[idx] for idx in batch_indices]
 
             # 2. バッチ内動的パディング (無駄なパディングを排除して計算量削減)
             seq_len = max(len(ids) for ids in batch_ids)
-            input_ids = np.full((len(batch_pairs), seq_len), fill_value=PAD_ID, dtype=np.int64)
-            attention_mask = np.zeros((len(batch_pairs), seq_len), dtype=np.int64)
+            input_ids = np.full((len(batch_ids), seq_len), fill_value=self.pad_id, dtype=np.int64)
+            attention_mask = np.zeros((len(batch_ids), seq_len), dtype=np.int64)
 
             for b_idx, ids in enumerate(batch_ids):
                 input_ids[b_idx, :len(ids)] = ids
@@ -272,9 +362,9 @@ class RuriV3RerankerLite:
             else:
                 batch_scores = logits
 
-            all_scores.append(batch_scores)
+            result[batch_indices] = batch_scores
 
-        return np.concatenate(all_scores, axis=0)
+        return result
 
     def rerank(
         self,
@@ -284,7 +374,7 @@ class RuriV3RerankerLite:
         top_k: Optional[int] = None,
         return_documents: bool = True,
         normalize: bool = True,
-        max_length: int = 512
+        max_length: Optional[int] = None,
     ) -> List[Dict[str, Any]]:
         """
         クエリに対してドキュメント群をスコアリングし、スコア降順でリランキングした結果を返します。
@@ -296,7 +386,7 @@ class RuriV3RerankerLite:
             top_k: 返却する上位件数 (None の場合は全件)
             return_documents: 結果辞書に元のドキュメント文字列を含めるかどうか
             normalize: True の場合 Sigmoid 確率値 (0.0〜1.0)、False の場合 logits
-            max_length: 最大シーケンス長
+            max_length: 最大シーケンス長 (デフォルト: インスタンス設定値 [初期値 2048]、最大 8192 まで対応)
 
         Returns:
             List[Dict[str, Any]]: 降順ソートされたリランキング結果リスト

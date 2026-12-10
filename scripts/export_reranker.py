@@ -5,6 +5,7 @@
 4. onnxconverter-common により FP16 ONNX へ変換
 5. FlatBuffers 形式トークナイザー辞書およびラッパー、LICENSE、README を配備
 """
+import json
 import os
 import sys
 import shutil
@@ -108,6 +109,29 @@ def main():
 
     # LICENSE のコピー
     shutil.copyfile("LICENSE", os.path.join(OUT_DIR, "LICENSE"))
+
+    # lite_config.json の生成 (Reranker デフォルト 2048・モデル上限 max_seq_length を記録)
+    tok_max = getattr(tokenizer, "model_max_length", None)
+    pos_max = getattr(getattr(model, "config", None), "max_position_embeddings", None)
+    if isinstance(tok_max, int) and 0 < tok_max < 1_000_000:
+        max_seq_length = tok_max
+    elif isinstance(pos_max, int) and pos_max > 0:
+        max_seq_length = pos_max
+    else:
+        max_seq_length = 8192
+
+    lite_config = {
+        "base_model": MODEL_ID,
+        "spm_fb": "ruri_v3_reranker_310m.spm.fb",
+        "bos_id": int(tokenizer.bos_token_id) if tokenizer.bos_token_id is not None else 1,
+        "eos_id": int(tokenizer.eos_token_id) if tokenizer.eos_token_id is not None else 2,
+        "pad_id": int(tokenizer.pad_token_id) if tokenizer.pad_token_id is not None else 3,
+        "default_max_length": 2048,
+        "max_seq_length": int(max_seq_length),
+    }
+    with open(os.path.join(OUT_DIR, "lite_config.json"), "w", encoding="utf-8") as f:
+        json.dump(lite_config, f, ensure_ascii=False, indent=2)
+    print(f"  lite_config.json 生成完了: default_max_length={lite_config['default_max_length']}, max_seq_length={lite_config['max_seq_length']}")
 
     # Wheels ディレクトリの配置 (cp311-abi3 Wheel を優先して最新を選択)
     os.makedirs(os.path.join(OUT_DIR, "wheels"), exist_ok=True)

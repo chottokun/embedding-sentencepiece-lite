@@ -273,14 +273,25 @@ def _load_hf_model(repo_id: str):
         return AutoModel.from_pretrained(repo_id, torch_dtype=torch.float32)
 
 
-def _fetch_max_seq_length(repo_id: str):
+def _fetch_max_seq_length(repo_id: str, tokenizer=None, model=None):
     try:
         path = hf_hub_download(repo_id=repo_id, filename="sentence_bert_config.json")
         with open(path, encoding="utf-8") as f:
             cfg = json.load(f)
-        return cfg.get("max_seq_length")
+        val = cfg.get("max_seq_length")
+        if isinstance(val, int) and val > 0:
+            return val
     except Exception:
-        return None
+        pass
+    if tokenizer is not None:
+        tok_max = getattr(tokenizer, "model_max_length", None)
+        if isinstance(tok_max, int) and 0 < tok_max < 1_000_000:
+            return tok_max
+    if model is not None:
+        pos_max = getattr(getattr(model, "config", None), "max_position_embeddings", None)
+        if isinstance(pos_max, int) and pos_max > 0:
+            return pos_max
+    return None
 
 
 def export_model(model_key: str, spm_to_fb_bin: str, wheel_path: str, out_root: str = None):
@@ -460,7 +471,7 @@ def export_model(model_key: str, spm_to_fb_bin: str, wheel_path: str, out_root: 
         "allow_fp16": cfg.get("allow_fp16", True),
         "fp16_cos_threshold": cfg.get("fp16_cos_threshold", 0.995),
     }
-    max_seq_length = _fetch_max_seq_length(repo_id)
+    max_seq_length = _fetch_max_seq_length(repo_id, tokenizer=tokenizer, model=model)
     if max_seq_length:
         lite_config["max_seq_length"] = max_seq_length
     if permuted:
