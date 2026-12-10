@@ -17,7 +17,7 @@ A lightweight text embedding and cross-encoder reranker inference environment an
   - **multilingual-e5-base**: [`Chottokun/multilingual-e5-base-lite`](https://huggingface.co/Chottokun/multilingual-e5-base-lite) (Local / HF Hub distribution)
   - **embeddinggemma-2**: [`Chottokun/embeddinggemma-2-lite`](https://huggingface.co/Chottokun/embeddinggemma-2-lite) (Local / HF Hub distribution)
 
-**Quick Links**: [Key Features](#key-features--technical-approach) | [Benchmark Highlights](#benchmark-highlights) | [Embedding Usage](#embedding-usage-encode) | [Reranker Usage](#reranker-usage-rerank) | [Development Workflow](#development-and-build-workflow) | [License & Citations](#license--redistribution-terms-apache-license-20)
+**Quick Links**: [Key Features](#key-features--technical-approach) | [Benchmark Highlights](#benchmark-highlights) | [Embedding Usage](#embedding-usage-encode) | [Reranker Usage](#reranker-usage-rerank) | [Docker Compose API Server](#docker-compose-api-server) | [Development Workflow](#development-and-build-workflow) | [License & Citations](#license--redistribution-terms-apache-license-20)
 
 ---
 
@@ -41,11 +41,15 @@ embedding-sentencepiece-lite/
 ├── AGENTS.md                  # Strict engineering constraints & security policies (uv, secret protection)
 ├── .gitignore                 # Exclusion rules for large binaries, model weights, and cache dirs
 ├── .env.example               # Template for environment variables (HF_TOKEN, etc.)
+├── Dockerfile                 # Zero-Torch API server container (cpu / gpu runtime)
+├── docker-compose.yml         # Docker Compose definition with CPU & GPU profiles
 ├── .github/workflows/
 │   ├── ci.yml                 # cp311-abi3 wheel build, Python 3.11–3.13 matrix tests, security checks
 │   └── release.yml            # Automated GitHub Releases publishing on version tags
 ├── packages/
 │   └── sentencepiece_lite/    # CPython Stable ABI (cp311-abi3) extension sources (sbp_module.cc, etc.)
+├── server/
+│   └── app.py                 # Lightweight FastAPI server (/health, /v1/embeddings, /v1/rerank)
 ├── docs/
 │   ├── benchmark.md           # Detailed benchmark report for embedding models
 │   └── reranker_benchmark.md  # Detailed benchmark & architectural trade-off report for reranker
@@ -65,6 +69,7 @@ embedding-sentencepiece-lite/
     ├── deploy_to_hf.py        # Automated deployment to Hugging Face (multi-model support)
     ├── deploy_reranker_to_hf.py # Secure deployment script for reranker model
     ├── test_inference.py      # Verification of mathematical equivalence with PyTorch
+    ├── test_max_length.py     # Unit tests for max_length, clamping, and length-sorted batching
     ├── test_reranker_robustness.py # Automated edge-case & robustness test suite for reranker
     └── benchmark.py           # Latency and throughput benchmark script
 ```
@@ -164,6 +169,11 @@ print(f"Query vs Tokyo: {similarities[0]:.4f}")
 print(f"Query vs Osaka: {similarities[1]:.4f}")
 ```
 
+> **8k Context Support & Length-Sorted Batching**:
+> - The default sequence length is driven by `max_seq_length` in `lite_config.json` (**8192** for `ruri-v3`, automatically clamped to `512` for `multilingual-e5-base` and `2048` for `embeddinggemma-2`).
+> - You can configure `max_length` in 3 ways: at initialization (`LiteEmbedder(..., max_seq_length=2048)`), via attribute (`model.max_seq_length = 1024`), or per call (`model.encode(..., max_length=512)`).
+> - Inputs exceeding `batch_size` are sorted by token length during inference and restored to original order, preventing excessive padding and OOM on mixed-length batches.
+
 ---
 
 ## Reranker Usage (Rerank)
@@ -211,6 +221,57 @@ for rank, item in enumerate(results, start=1):
 
 > **Recommended Two-Stage Retrieval Pipeline**:
 > Since Cross-Encoders exhibit $O(N)$ computational complexity, it is best practice to first retrieve **Top-20 to Top-30** candidate documents via `ruri-v3-30m-lite` (Bi-Encoder embeddings in $<10$ ms), and then rerank them using `ruri-v3-reranker-310m-lite` before passing them to downstream LLMs.
+
+> **Configurable Max Sequence Length (Default 2k / Up to 8k)**:
+> - Reads `default_max_length` / `max_seq_length` from `lite_config.json`, defaulting to **2048 (2k)** with an upper bound of **8192 (8k)**.
+> - Supports 3-way configuration: constructor (`RuriV3RerankerLite(..., max_length=4096)`), attribute mutation (`reranker.max_length = 1024`), and per-call override (`rerank(..., max_length=8192)` / `score(..., max_length=512)`), with length-sorted batching.
+
+---
+
+## Docker Compose API Server
+
+Run a zero-Torch FastAPI inference server ([`server/app.py`](server/app.py)) using Docker Compose (bound to `127.0.0.1:8000` on the host):
+
+### 1. Start the Server
+
+```bash
+# CPU mode (default)
+docker compose up -d --build
+
+# GPU mode (requires NVIDIA Container Toolkit)
+docker compose --profile gpu up -d --build
+```
+
+### 2. Environment Variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `EMBED_REPO_ID` | `Chottokun/ruri-v3-30m-lite` | Hugging Face repo for Embedding model |
+| `EMBED_MAX_SEQ_LENGTH` | (empty = model default `8192`) | Override default embedding max length |
+| `RERANK_ENABLED` | `true` | Enable or disable loading the reranker |
+| `RERANK_REPO_ID` | `Chottokun/ruri-v3-reranker-310m-lite` | Hugging Face repo for Reranker model |
+| `RERANK_PRECISION` | `auto` | `auto` / `int8_full` / `pruned_16l` / `fp16` / `fp32` |
+| `RERANK_MAX_LENGTH` | (empty = default `2048`) | Override default reranker max length |
+| `DEVICE` | `cpu` (`cuda` in `gpu` profile) | `auto` / `cpu` / `cuda` |
+| `API_KEY` | (empty = auth disabled) | Requires `Authorization: Bearer <API_KEY>` when set |
+| `HF_TOKEN` | (empty) | Optional Hugging Face token |
+
+### 3. Example Requests
+
+```bash
+# Health check
+curl -s http://127.0.0.1:8000/health
+
+# Embedding (OpenAI-compatible)
+curl -s http://127.0.0.1:8000/v1/embeddings \
+  -H "Content-Type: application/json" \
+  -d '{"input": ["日本の首都はどこですか？"], "max_length": 8192}'
+
+# Rerank
+curl -s http://127.0.0.1:8000/v1/rerank \
+  -H "Content-Type: application/json" \
+  -d '{"query": "日本の首都はどこですか？", "documents": ["大阪は関西の中心です。", "日本の首都は東京都です。"], "max_length": 2048}'
+```
 
 ---
 

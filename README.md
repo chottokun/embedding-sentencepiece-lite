@@ -17,7 +17,7 @@ PyTorch や Transformers に依存せず、**`sentencepiece_lite` + `onnxruntime
   - **multilingual-e5-base**: [`Chottokun/multilingual-e5-base-lite`](https://huggingface.co/Chottokun/multilingual-e5-base-lite) (ローカル/HF配布対応)
   - **embeddinggemma-2**: [`Chottokun/embeddinggemma-2-lite`](https://huggingface.co/Chottokun/embeddinggemma-2-lite) (ローカル/HF配布対応)
 
-**ナビゲーション**: [特徴と技術的アプローチ](#技術的アプローチと解決する課題) | [性能評価要約](#性能評価要約) | [埋め込みの利用方法](#埋め込みモデルの利用方法encode) | [リランカーの利用方法](#リランカーの利用方法rerank) | [開発・検証手順](#開発検証ビルド手順開発者向け) | [ライセンス・帰属表示](#ライセンス再配布条件-apache-license-20)
+**ナビゲーション**: [特徴と技術的アプローチ](#技術的アプローチと解決する課題) | [性能評価要約](#性能評価要約) | [埋め込みの利用方法](#埋め込みモデルの利用方法encode) | [リランカーの利用方法](#リランカーの利用方法rerank) | [Docker Compose で起動](#docker-compose-による-api-サーバー起動) | [開発・検証手順](#開発検証ビルド手順開発者向け) | [ライセンス・帰属表示](#ライセンス再配布条件-apache-license-20)
 
 ---
 
@@ -41,11 +41,15 @@ embedding-sentencepiece-lite/
 ├── AGENTS.md                  # 厳格な開発制約・セキュリティ方針 (uv利用・秘密情報保護)
 ├── .gitignore                 # 巨大モデル重み・秘密情報・キャッシュの除外設定
 ├── .env.example               # 環境変数テンプレート (HF_TOKEN 等)
+├── Dockerfile                 # Zero-Torch API サーバー用コンテナ定義 (cpu / gpu 切替)
+├── docker-compose.yml         # CPU / GPU プロファイル対応 Docker Compose 設定
 ├── .github/workflows/
 │   ├── ci.yml                 # cp311-abi3 ビルド・Python 3.11〜3.13 検証・脆弱性チェック
 │   └── release.yml            # タグプッシュ時の GitHub Releases 自動公開
 ├── packages/
 │   └── sentencepiece_lite/    # CPython Stable ABI (cp311-abi3) 拡張ソース (sbp_module.cc 等)
+├── server/
+│   └── app.py                 # FastAPI 推論 API サーバー (/health, /v1/embeddings, /v1/rerank)
 ├── docs/
 │   ├── benchmark.md           # 埋め込みモデルの性能評価レポート
 │   └── reranker_benchmark.md  # リランカーモデルの性能評価・トレードオフ考察レポート
@@ -65,6 +69,7 @@ embedding-sentencepiece-lite/
     ├── deploy_to_hf.py        # Hugging Face への埋め込みモデル自動デプロイ (マルチモデル対応)
     ├── deploy_reranker_to_hf.py # Hugging Face へのリランカー自動デプロイ
     ├── test_inference.py      # PyTorch 公式出力との数学的等価性検証
+    ├── test_max_length.py     # 最大トークン長・クランプ・長さソートバッチング単体テスト
     ├── test_reranker_robustness.py # リランカーの境界値・頑健性自動テストスイート
     └── benchmark.py           # 推論レイテンシ・スループット測定スクリプト
 ```
@@ -165,6 +170,11 @@ print(f"クエリ vs 東京: {similarities[0]:.4f}")
 print(f"クエリ vs 大阪: {similarities[1]:.4f}")
 ```
 
+> **最大トークン長（8k 対応）と長さソートバッチング**:
+> - デフォルトの最大長は `lite_config.json` の `max_seq_length` に従います（`ruri-v3` は **8192**、`multilingual-e5-base` は `512`、`embeddinggemma-2` は `2048` へ自動制限）。
+> - 個別設定は **初期化時**（`LiteEmbedder(..., max_seq_length=2048)`）、**属性変更**（`model.max_seq_length = 1024`）、**呼び出し時**（`model.encode(..., max_length=512)`）の 3 通りに対応しています。
+> - `batch_size` を超える入力ではトークン長降順にソートしてバッチ推論し、元の順序に復元して返すため、短文・長文混在時の過剰パディングや OOM を防ぎます。
+
 ---
 
 ## リランカーの利用方法（Rerank）
@@ -212,6 +222,57 @@ for rank, item in enumerate(results, start=1):
 
 > **実務における検索パイプライン設計（2段階検索）**:
 > Cross-Encoder は計算量が $O(N)$ となるため、まず `ruri-v3-30m-lite`（Bi-Encoder 埋め込み）で大量の候補から **Top-20〜30 件** を数ミリ秒で絞り込み、その後に `ruri-v3-reranker-310m-lite` で精密リランキングを行うことで、レイテンシと精度のバランスが取れたシステムを構築できます。
+
+> **最大トークン長（デフォルト 2k / 最大 8k）**:
+> - `lite_config.json` の `default_max_length` / `max_seq_length` を読み込み、未指定時のデフォルトは **2048（2k）**、モデル上限は **8192（8k）** です。
+> - **初期化時**（`RuriV3RerankerLite(..., max_length=4096)`）、**属性変更**（`reranker.max_length = 1024`）、**呼び出し時**（`reranker.rerank(..., max_length=8192)` / `reranker.score(..., max_length=512)`）の 3 通りで個別に設定できます。長文混在バッチも長さソートバッチングで安全に処理されます。
+
+---
+
+## Docker Compose による API サーバー起動
+
+PyTorch / Transformers を含まない軽量 FastAPI サーバー（[`server/app.py`](server/app.py)）を Docker Compose で起動できます（ホスト側は `127.0.0.1:8000` にバインドされます）。
+
+### 1. 起動コマンド
+
+```bash
+# CPU 版（デフォルト）
+docker compose up -d --build
+
+# GPU 版（NVIDIA Container Toolkit 環境）
+docker compose --profile gpu up -d --build
+```
+
+### 2. 主な環境変数
+
+| 変数名 | デフォルト値 | 説明 |
+|---|---|---|
+| `EMBED_REPO_ID` | `Chottokun/ruri-v3-30m-lite` | Embedding モデルの HF リポジトリ |
+| `EMBED_MAX_SEQ_LENGTH` | (空 = モデル設定 `8192`) | Embedding 既定最大長の上書き |
+| `RERANK_ENABLED` | `true` | Reranker をロードするかどうか |
+| `RERANK_REPO_ID` | `Chottokun/ruri-v3-reranker-310m-lite` | Reranker モデルの HF リポジトリ |
+| `RERANK_PRECISION` | `auto` | `auto` / `int8_full` / `pruned_16l` / `fp16` / `fp32` 等 |
+| `RERANK_MAX_LENGTH` | (空 = 既定 `2048`) | Reranker 既定最大長の上書き |
+| `DEVICE` | `cpu` (`gpu` プロファイルは `cuda`) | `auto` / `cpu` / `cuda` |
+| `API_KEY` | (空 = 認証無効) | 設定時は `Authorization: Bearer <API_KEY>` を必須化 |
+| `HF_TOKEN` | (空) | 限定公開モデル取得やレート制限緩和用トークン |
+
+### 3. API リクエスト例
+
+```bash
+# ヘルスチェック
+curl -s http://127.0.0.1:8000/health
+
+# Embedding (OpenAI 互換 / max_length 個別指定可)
+curl -s http://127.0.0.1:8000/v1/embeddings \
+  -H "Content-Type: application/json" \
+  -d '{"input": ["日本の首都はどこですか？"], "max_length": 8192}'
+
+# Rerank
+curl -s http://127.0.0.1:8000/v1/rerank \
+  -H "Content-Type: application/json" \
+  -d '{"query": "日本の首都はどこですか？", "documents": ["大阪は関西の中心です。", "日本の首都は東京都です。"], "max_length": 2048}'
+```
 
 ---
 

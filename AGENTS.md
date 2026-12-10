@@ -3,13 +3,13 @@
 ## Strict Constraints
 - **Package Manager**: All executions and installations must use `uv`. Direct usage of `pip` or `conda` is forbidden.
 - **Runtime Isolation**:
-  - `dist_assets/ruri_v3_lite.py` must NEVER import `torch` or `transformers`.
-  - Allowed runtime dependencies: `sentencepiece_lite`, `onnxruntime` / `onnxruntime-gpu`, `numpy`, `huggingface_hub`.
+  - `dist_assets/ruri_v3_lite.py`, `dist_assets/ruri_v3_reranker_lite.py`, and `server/app.py` must NEVER import `torch` or `transformers`.
+  - Allowed runtime dependencies: `sentencepiece_lite`, `onnxruntime` / `onnxruntime-gpu`, `numpy`, `huggingface_hub` (plus `fastapi` / `uvicorn` for `server/app.py`).
 - **Inference Separation**:
   - CPU: Tokenization via `sentencepiece_lite` (BOS/EOS injection, padding, truncation).
   - GPU/CPU: Matrix multiplication via `onnxruntime`.
 - **Model Switching & Precision Policy**:
-  - Check CUDA Compute Capability via `ctypes` (`nvcuda.dll` / `libcuda.so`). Do NOT import PyTorch for this check.
+  - Check CUDA Compute Capability via `ctypes` (`nvcuda.dll` / `libcuda.so.1` / `libcuda.so`). Do NOT import PyTorch for this check.
   - Capability < 7.0 (e.g. GTX 1080) or CPU: Load `model.onnx` (FP32).
   - Capability >= 7.0 (e.g. Tesla T4, RTX 3060): Load `model_fp16.onnx` (FP16) by default when `allow_fp16=true` (`gpu_precision="fp16"`).
   - Model-specific override: When `lite_config.json` sets `"gpu_precision": "fp32"` / `"allow_fp16": false` (e.g. `embeddinggemma-2`, whose activation dynamic range degrades in IEEE FP16 on GPU), load `model.onnx` (FP32) even on Capability >= 7.0 GPUs.
@@ -31,7 +31,11 @@
 - `scripts/verify_lite_set.py`: Verify generated lite set (tokenizer IDs, FP32 cosine similarity, FP16 route & GPU precision policy gate, and `HF_HUB_OFFLINE=1` offline smoke test).
 - `scripts/deploy_to_hf.py`: Upload `dist_assets/` to target Hugging Face model repo.
 - `scripts/test_inference.py`: Verification script executing `dist_assets/ruri_v3_lite.py` under various text inputs.
-- `dist_assets/ruri_v3_lite.py`: Self-contained wrapper class for end-users.
+- `scripts/test_max_length.py`: Offline unit tests for configurable `max_length` (8k embed / 2k rerank), clamping, and length-sorted batching.
+- `dist_assets/ruri_v3_lite.py`: Self-contained embedding wrapper class for end-users (default `8192` via `lite_config.json`).
+- `dist_assets/ruri_v3_reranker_lite.py`: Self-contained reranker wrapper class for end-users (default `2048`, max `8192` via `lite_config.json`).
+- `server/app.py`: Zero-Torch FastAPI inference server (`/health`, `/v1/embeddings`, `/v1/rerank`).
+- `Dockerfile` & `docker-compose.yml`: Containerized deployment definitions (CPU default and `--profile gpu`).
 - `dist_assets/wheels/`: Built `sentencepiece_lite` wheel files.
 
 ---
