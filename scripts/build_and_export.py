@@ -117,8 +117,10 @@ MODEL_CONFIGS = {
         "export_target": "auto",
         "gpu_precision": "fp16",
         # 実測 (14文プローブ, 真の Wo=24ノード除外): 299.8 MiB (FP32比 -71.7%),
-        # mean_cos=0.991346, min_cos=0.979370, CPU レイテンシ 1.2〜1.4x 高速化
-        "cpu_precision": "int8_wo_fp16",
+        # mean_cos=0.991346, min_cos=0.979370, CPU レイテンシ 1.2〜1.4x 高速化。
+        # Stage2 JMTEB (JSTS 1457, JaQKet 50q/1550d) で ΔRecall@10=-0.0400, ΔNDCG@10=-0.0210 と
+        # 事前基準未達のため CPU 既定は fp32 に戻し、int8_wo_fp16 は opt-in として残す。
+        "cpu_precision": "fp32",
         "allow_fp16": True,
         "fp16_cos_threshold": 0.995,
         # XLM-R は q/k/v/out が全て [H, H] のため形状フォールバックは禁止 (重みハッシュ照合を使用)
@@ -1113,6 +1115,19 @@ def build_generic_readme(model_key: str, cfg: dict, wheel_path: str, lite_config
         cpu_note += f" ({qi['size_mib']:.1f} MiB, mean_cos={qi['mean_cos']:.5f}, min_cos={qi['min_cos']:.5f})"
     if cpu_prec != "fp32":
         cpu_note += '（厳密な FP32 精度が必要な場合は `precision="fp32"` を指定してください）'
+    else:
+        opt_in_int8 = [
+            p
+            for p, k in (
+                ("int8_wo_fp16", "onnx_int8_wo_fp16"),
+                ("int8_wo_fp32", "onnx_int8_wo_fp32"),
+                ("int8_full", "onnx_int8_full"),
+            )
+            if lite_config.get(k)
+        ]
+        if opt_in_int8:
+            opts = " / ".join(f'`precision="{p}"`' for p in opt_in_int8)
+            cpu_note += f"（軽量化が必要な場合は opt-in として {opts} を利用できます）"
 
     return f"""---
 license: {cfg['license']}

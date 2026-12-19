@@ -115,6 +115,9 @@ End-to-end throughput (sentences/sec, with ms/sentence in parentheses) on 128 mi
 
 > **Per-Model GPU Precision Policy (`gpu_precision` / `allow_fp16`)**:
 > Because `embeddinggemma-2` has a wide activation dynamic range that degrades to `cos = 0.870` under IEEE FP16 execution on T4 GPUs, its `lite_config.json` specifies `"gpu_precision": "fp32"` (`"allow_fp16": false`). `LiteEmbedder` automatically selects `model.onnx` (FP32) even on CC $\ge 7.0$ GPUs to guarantee `cos = 1.000000`.
+>
+> **Per-Model CPU Default Precision Policy (`cpu_precision`)**:
+> Based on the Stage2 JMTEB evaluation ([docs/benchmark.md](docs/benchmark.md)), `embeddinggemma-2` keeps `int8_wo_fp32` as its CPU default, while `multilingual-e5-base` reverts to `fp32` as its CPU default (`precision="int8_wo_fp16"` remains available as an opt-in).
 
 ### 4. Package Footprint & Memory Consumption
 | Evaluation Metric | Standard PyTorch + Transformers | Zero-Torch Stack (Ours) | Reduction |
