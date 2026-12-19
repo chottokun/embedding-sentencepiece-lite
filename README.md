@@ -117,7 +117,7 @@ Google Colab Tesla T4 (CC 7.5, VRAM 15GB) 実機における日英混在128文�
 > `embeddinggemma-2` は活性値のダイナミックレンジが広く、T4 等の GPU で IEEE FP16 実行すると `cos = 0.870` まで劣化することが実機検証で確認されたため、`lite_config.json` で `"gpu_precision": "fp32"` (`"allow_fp16": false`) を設定しています。これにより、`LiteEmbedder` は CC 7.0 以上の GPU でも自動的に `model.onnx`（FP32）を選択し、`cos = 1.000000` の完全な精度を維持します。
 >
 > **モデル別 CPU 既定精度ポリシー (`cpu_precision`)**:
-> Stage2 JMTEB 裏付け評価（[docs/benchmark.md](docs/benchmark.md)）に基づき、`embeddinggemma-2` は `int8_wo_fp32` を CPU 既定として維持し、`multilingual-e5-base` は事前基準未達のため CPU 既定を `fp32` へ差し戻しています（`precision="int8_wo_fp16"` による opt-in 利用は可能）。
+> Stage2 / Stage3 JMTEB 裏付け評価（[docs/benchmark.md](docs/benchmark.md)）に基づき、`embeddinggemma-2` は `int8_wo_fp32` を CPU 既定として維持し、`multilingual-e5-base` は `Wo`（24ノード）に加えて FFN `intermediate.dense`（12ノード）を除外・FP16格納する `int8_wo_fp16`（計36ノード除外）で事前基準を全充足したため CPU 既定として採用しています（サイズ -69.1% / 常駐 VmRSS -57.6% の見返りが大きい一方、encode 速度比は約 1.035 倍・ΔRecall@10 は基準境界ちょうどの `-0.020` のため、メモリ余裕下で速度や厳密精度を重視する場合は `precision="fp32"` の明示指定も合理的です）。
 
 ### 4. パッケージ容量・メモリ消費量（実測値）
 | 評価項目 | 従来の標準構成 (PyTorch + Transformers) | 本実装 (Zero-Torch 構成) | 削減率 |

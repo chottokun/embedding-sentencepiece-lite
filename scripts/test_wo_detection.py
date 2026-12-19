@@ -13,6 +13,7 @@ from onnx import TensorProto, helper, numpy_helper
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from onnx_utils import (  # noqa: E402
     build_weight_name_map,
+    find_ffn_intermediate_matmul_nodes,
     find_wo_matmul_nodes,
     validate_wo_node_count,
 )
@@ -231,6 +232,40 @@ class TestWoDetection(unittest.TestCase):
         self.assertEqual(wmap.get("val_transposed"), "layer.0.mlp.Wo.weight")
         self.assertNotIn("val_shared", wmap)  # 共有重みは曖昧なため除外
         self.assertNotIn("val_bias", wmap)    # 1次元は対象外
+
+    def test_ffn_intermediate_detection(self):
+        H, I = 64, 256
+        model = _make_matmul_graph(
+            [
+                ("mm_attn_out", "encoder.layer.0.attention.output.dense.weight", (H, H)),
+                ("mm_fc1", "encoder.layer.0.intermediate.dense.weight", (H, I)),
+                ("mm_fc2", "encoder.layer.0.output.dense.weight", (I, H)),
+            ],
+            hidden_size=H,
+        )
+        wo = find_wo_matmul_nodes(model, hidden_size=H, expected_num_layers=1, strict_count_check=True)
+        inter = find_ffn_intermediate_matmul_nodes(model)
+        self.assertEqual(wo, ["mm_attn_out", "mm_fc2"])
+        self.assertEqual(inter, ["mm_fc1"])
+        self.assertEqual(sorted(set(wo) | set(inter)), ["mm_attn_out", "mm_fc1", "mm_fc2"])
+
+    def test_ffn_intermediate_detection_with_weight_map(self):
+        H, I = 64, 256
+        model = _make_matmul_graph(
+            [
+                ("n0", "val_0", (H, H)),
+                ("n1", "val_1", (H, I)),
+                ("n2", "val_2", (I, H)),
+            ],
+            hidden_size=H,
+        )
+        wmap = {
+            "val_0": "encoder.layer.0.attention.output.dense.weight",
+            "val_1": "encoder.layer.0.intermediate.dense.weight",
+            "val_2": "encoder.layer.0.output.dense.weight",
+        }
+        self.assertEqual(find_ffn_intermediate_matmul_nodes(model), [])
+        self.assertEqual(find_ffn_intermediate_matmul_nodes(model, weight_name_map=wmap), ["n1"])
 
 
 if __name__ == "__main__":

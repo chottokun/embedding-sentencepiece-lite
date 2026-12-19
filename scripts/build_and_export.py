@@ -36,6 +36,7 @@ from onnx_utils import (
     build_weight_name_map,
     cleanup_external_data,
     evaluate_onnx_cosine,
+    find_ffn_intermediate_matmul_nodes,
     find_wo_matmul_nodes,
     quantize_dynamic_int8,
     sanitize_fp16_cast_nodes,
@@ -116,15 +117,17 @@ MODEL_CONFIGS = {
         "license": "mit",
         "export_target": "auto",
         "gpu_precision": "fp16",
-        # 実測 (14文プローブ, 真の Wo=24ノード除外): 299.8 MiB (FP32比 -71.7%),
-        # mean_cos=0.991346, min_cos=0.979370, CPU レイテンシ 1.2〜1.4x 高速化。
-        # Stage2 JMTEB (JSTS 1457, JaQKet 50q/1550d) で ΔRecall@10=-0.0400, ΔNDCG@10=-0.0210 と
-        # 事前基準未達のため CPU 既定は fp32 に戻し、int8_wo_fp16 は opt-in として残す。
-        "cpu_precision": "fp32",
+        # Stage3 診断・JMTEB 再評価 (JSTS 1457, JaQKet 50q/1550d):
+        # Wo (24) のみ除外時は ΔR@10=-0.0400 / ΔNDCG@10=-0.0210 と未達だったが、
+        # FFN intermediate.dense (12) を追加除外 (計36ノード, FP16格納) した C1 で
+        # 327.2 MiB (FP32比 30.9%), mean_cos=0.995529 / min_cos=0.994074 (34文),
+        # ΔSpearman=-0.004432 / ΔR@10=-0.020000 / ΔNDCG@10=+0.003801 と全基準 PASS。
+        "cpu_precision": "int8_wo_fp16",
         "allow_fp16": True,
         "fp16_cos_threshold": 0.995,
         # XLM-R は q/k/v/out が全て [H, H] のため形状フォールバックは禁止 (重みハッシュ照合を使用)
         "allow_wo_shape_fallback": False,
+        "exclude_ffn_intermediate": True,
         "allow_int8_wo_fp16": True,
         "int8_wo_fp16_cos_threshold": 0.99,
         "int8_wo_fp16_min_cos_threshold": 0.97,
@@ -595,6 +598,8 @@ def export_model(
         allow_shape_fb = bool(cfg.get("allow_wo_shape_fallback", False))
 
         wo_nodes = []
+        inter_nodes = []
+        weight_map = None
         if do_int8_wo_fp16 or do_int8_wo_fp32:
             # 1) まず生のノード/initializer 名で検出する
             raw_wo_nodes = find_wo_matmul_nodes(
@@ -629,6 +634,25 @@ def export_model(
                     strict_count_check=True,
                 )
 
+            if wo_nodes and bool(cfg.get("exclude_ffn_intermediate", False)):
+                inter_nodes = find_ffn_intermediate_matmul_nodes(fp32_model)
+                if not inter_nodes or (num_layers is not None and len(inter_nodes) != int(num_layers)):
+                    if weight_map is None:
+                        weight_map = build_weight_name_map(backbone, fp32_model)
+                    inter_nodes = find_ffn_intermediate_matmul_nodes(
+                        fp32_model, weight_name_map=weight_map
+                    )
+                if num_layers is not None and len(inter_nodes) != int(num_layers):
+                    print(
+                        f"  [warn] FFN intermediate 除外ノード数の不一致を検知: "
+                        f"検出={len(inter_nodes)}, 期待={num_layers}。Wo のみ除外で続行します。"
+                    )
+                    inter_nodes = []
+                else:
+                    print(f"  [info] FFN intermediate 層も除外対象に追加: {len(inter_nodes)} ノード")
+
+        exclude_nodes = sorted(set(wo_nodes) | set(inter_nodes))
+
         for variant_key, enabled, compress_fp16, out_filename, mean_override, min_override, cfg_mean_key, cfg_min_key in (
             (
                 "int8_wo_fp16",
@@ -654,7 +678,7 @@ def export_model(
             if not enabled:
                 continue
             label = variant_key.upper()
-            if not wo_nodes:
+            if not exclude_nodes:
                 print(f"  [info] 有効な Wo MatMul ノード集合が得られないため {label} をスキップします")
                 continue
             wo_thresh = mean_override if mean_override is not None else float(cfg.get(cfg_mean_key) or 0.99)
@@ -663,7 +687,7 @@ def export_model(
             stats = quantize_dynamic_int8(
                 fp32_onnx_path,
                 variant_path,
-                nodes_to_exclude=wo_nodes,
+                nodes_to_exclude=exclude_nodes,
                 compress_excluded_to_fp16=compress_fp16,
             )
             mean_cos, min_cos = evaluate_onnx_cosine(
@@ -680,7 +704,8 @@ def export_model(
                 "min_cos": round(min_cos, 6),
                 "threshold": wo_thresh,
                 "min_threshold": float(wo_min_thresh) if wo_min_thresh is not None else None,
-                "wo_nodes_excluded": len(wo_nodes),
+                "wo_nodes_excluded": len(exclude_nodes),
+                "ffn_intermediate_excluded": bool(inter_nodes),
                 "wo_tensors_fp16": stats["fp16_compressed_tensors"],
                 "status": "passed" if passed else "rejected_below_threshold",
             }
@@ -694,7 +719,7 @@ def export_model(
                 print(
                     f"  {label} PASS: {size_mib:.1f} MiB | "
                     f"mean_cos={mean_cos:.6f} min_cos={min_cos:.6f} "
-                    f"(Wo 除外={len(wo_nodes)}, FP16化={stats['fp16_compressed_tensors']})"
+                    f"(除外={len(exclude_nodes)}, FP16化={stats['fp16_compressed_tensors']})"
                 )
             else:
                 os.remove(variant_path)

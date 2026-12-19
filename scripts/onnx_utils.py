@@ -66,6 +66,50 @@ _WO_NAME_PATTERNS: Tuple[re.Pattern, ...] = (
     re.compile(r"(?:^|[^A-Za-z0-9])(?:o_proj|down_proj)(?:$|[^A-Za-z0-9])"),
 )
 
+_FFN_INTERMEDIATE_NAME_PATTERNS: Tuple[re.Pattern, ...] = (
+    # BERT / XLM-R: intermediate.dense
+    re.compile(r"(?:^|[^A-Za-z0-9])intermediate\.dense(?:$|[^A-Za-z0-9])"),
+    # ModernBERT / ruri-v3: mlp.Wi
+    re.compile(r"(?:^|[^A-Za-z0-9])Wi(?:$|[^A-Za-z0-9])"),
+    # Gemma / Llama 系: up_proj / gate_proj
+    re.compile(r"(?:^|[^A-Za-z0-9])(?:up_proj|gate_proj)(?:$|[^A-Za-z0-9])"),
+)
+
+
+def _is_ffn_intermediate_name(text: str) -> bool:
+    """ノード名 / initializer 名 / 復元済みパラメータ名が FFN 中間射影層に該当するか判定する。"""
+    if not text:
+        return False
+    return any(pat.search(text) for pat in _FFN_INTERMEDIATE_NAME_PATTERNS)
+
+
+def find_ffn_intermediate_matmul_nodes(
+    model_or_path: Union[str, onnx.ModelProto],
+    *,
+    weight_name_map: Optional[Dict[str, str]] = None,
+) -> List[str]:
+    """FFN 中間射影層 (例: BERT/XLM-R の intermediate.dense) に該当する MatMul ノード名を抽出する。"""
+    model = onnx.load(model_or_path) if isinstance(model_or_path, str) else model_or_path
+    found: List[str] = []
+    seen = set()
+    for node in model.graph.node:
+        if node.op_type != "MatMul" or not node.name or node.name in seen:
+            continue
+        matched = _is_ffn_intermediate_name(node.name)
+        if not matched:
+            for inp in node.input:
+                if _is_ffn_intermediate_name(inp):
+                    matched = True
+                    break
+                if weight_name_map and inp in weight_name_map:
+                    if _is_ffn_intermediate_name(weight_name_map[inp]):
+                        matched = True
+                        break
+        if matched:
+            found.append(node.name)
+            seen.add(node.name)
+    return found
+
 
 def _is_wo_name(text: str) -> bool:
     """ノード名 / initializer 名 / 復元済みパラメータ名が Wo (出力射影) に該当するか判定する。"""
