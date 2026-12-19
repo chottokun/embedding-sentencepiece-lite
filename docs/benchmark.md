@@ -187,3 +187,34 @@
 
 - **全モデル・全バッチで GPU スループットが参照実装（PyTorch + SentenceTransformers）を凌駕**: Batch=32 で **2.2〜3.0 倍**、単一クエリ（Batch=1）でも **1.7〜3.3 倍** 高速に動作します。
 - **マルチモーダル塔排除による VRAM 削減**: `embeddinggemma-2` の参照実装は画像・音声塔を含むマルチモーダル全体をロードするため GPU ピークメモリが約 2,988 MB に達しますが、本実装はテキスト塔（`language_model`）のみを単一 ONNX として抽出しているため軽量に稼働します。
+
+---
+
+## CPU INT8 量子化ベンチマーク (INT8_Wo_FP16 / INT8_Wo_FP32)
+
+### 測定条件
+- **実行環境**: Linux x86_64, CPU 8 論理コア (`CPUExecutionProvider`, `intra_op_num_threads=4`, `ORT_ENABLE_ALL`)
+- **ツールバージョン**: PyTorch 2.16 / transformers 5.27 / ONNX 1.24 / ONNX Runtime 1.32
+- **プローブ**: 14 文（日英・短長・数値/コード混在、各モデルの推奨 `query_prefix` / `passage_prefix` 付与）、FP32 ONNX との Mean Pooling + L2 正規化後コサイン類似度 (`mean_cos` / `min_cos`)
+- **レイテンシ**: 中央値 (ms)。`ruri-v3-30m` / `multilingual-e5-base` は warmup=5, runs=20、`embeddinggemma-2` は warmup=3, runs=10
+
+### モデル別比較
+
+| モデル | 方式 | Wo 除外数 | サイズ (MiB) | FP32 比 | mean_cos | min_cos | b1_s32 (ms) | b1_s128 (ms) | b8_s128 (ms) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `ruri-v3-30m` | FP32 | - | 140.95 | 100.0% | 1.000000 | 1.000000 | 18.7 | 64.2 | 373.6 |
+| `ruri-v3-30m` | **INT8_Wo_FP16** | 20 | **39.04** | **27.7%** | **0.999230** | **0.998172** | **5.7** | **17.4** | **150.5** |
+| `ruri-v3-30m` | INT8_Full (参考) | 0 | 35.89 | 25.5% | 0.994097 | 0.989812 | 4.9 | 15.5 | 144.2 |
+| `multilingual-e5-base` | FP32 | - | 1059.63 | 100.0% | 1.000000 | 1.000000 | 24.5 | 70.4 | 609.8 |
+| `multilingual-e5-base` | **INT8_Wo_FP16** | 24 | **299.78** | **28.3%** | **0.991346** | **0.979370** | **17.6** | **54.6** | **510.6** |
+| `multilingual-e5-base` | INT8_Wo_FP16 (旧形状FB) | 60 | 320.11 | 30.2% | 0.994858 | 0.985091 | 20.3 | 61.0 | 537.8 |
+| `multilingual-e5-base` | INT8_Full (参考) | 0 | 265.97 | 25.1% | 0.975532 | 0.969130 | 13.7 | 47.2 | 461.3 |
+| `embeddinggemma-2` (text) | FP32 | - | 1039.60 | 100.0% | 1.000000 | 1.000000 | 60.1 | 153.1 | - |
+| `embeddinggemma-2` (text) | **INT8_Wo_FP32** (MatMul+Gather) | 48 | **378.12** | **36.4%** | **0.994678** | **0.991243** | **40.6** | **124.8** | - |
+| `embeddinggemma-2` (text) | INT8_Wo_FP32 (MatMul のみ) | 48 | 762.12 | 73.3% | 0.994792 | 0.991097 | 40.4 | 124.4 | - |
+
+### 主な知見
+- **重みハッシュ照合による Wo 特定**: PyTorch 2.x Dynamo ONNX エクスポータでは MatMul ノード/initializer 名が正規化されるため、生名前一致は 0 件となります。`build_weight_name_map()` による 2 次元重みテンソル照合により、ModernBERT (`Wo`, 20 件)・XLM-R (`attention.output.dense` / `output.dense`, 24 件)・Gemma (`o_proj` / `down_proj`, 48 件) のいずれも誤除外なく特定できます。
+- **`embeddinggemma-2` における `INT8_Wo_FP32` の有効性**: FP16 格納を使わず Wo を FP32 のまま保持することで、`mean_cos=0.994678` / `min_cos=0.991243` を維持したまま FP32 比 **-63.6%** の軽量化と **1.23x〜1.48x** の CPU 高速化を達成しました。また Gather (埋め込み層) の INT8 化による精度差は極小 (`mean_cos` 差 0.000114) で、サイズを 384 MiB 削減できます。
+- **`multilingual-e5-base` における旧形状フォールバックとの差**: XLM-R では Q/K/V も `[H, H]` であるため形状フォールバックは 60 ノードを除外してしまいますが、真の Wo 24 ノードのみを除外することで 20.3 MiB 小さく 1.05x〜1.15x 高速になりつつ `mean_cos >= 0.99` を満たします。
+- 注: `ruri-v3-30m` 計測時は別プロセスの C++ ビルドと並列実行していたため、特に FP32 側レイテンシには CPU 負荷変動を含む可能性があります。

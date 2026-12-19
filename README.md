@@ -56,6 +56,7 @@ embedding-sentencepiece-lite/
 ├── dist_assets/               # 配布用資産 (Hugging Face リポジトリ配信用)
 │   ├── README.md              # Hugging Face モデルカード
 │   ├── ruri_v3_lite.py        # 埋め込み推論ラッパー (PyTorch非依存, LiteEmbedder別名対応)
+│   ├── ruri_v3_hybrid_lite.py # 任意の BM25 ハイブリッド検索ラッパー (bm25s は遅延import)
 │   ├── ruri_v3_reranker_lite.py # リランカー推論ラッパー (PyTorch非依存, 約310行)
 │   ├── ruri_v3_30m.spm.fb     # FlatBuffers 形式トークナイザー辞書 (4.57MB)
 │   ├── tokenizer.model        # 元の SentencePiece 辞書
@@ -174,6 +175,9 @@ print(f"クエリ vs 大阪: {similarities[1]:.4f}")
 > - デフォルトの最大長は `lite_config.json` の `max_seq_length` に従います（`ruri-v3` は **8192**、`multilingual-e5-base` は `512`、`embeddinggemma-2` は `2048` へ自動制限）。
 > - 個別設定は **初期化時**（`LiteEmbedder(..., max_seq_length=2048)`）、**属性変更**（`model.max_seq_length = 1024`）、**呼び出し時**（`model.encode(..., max_length=512)`）の 3 通りに対応しています。
 > - `batch_size` を超える入力ではトークン長降順にソートしてバッチ推論し、元の順序に復元して返すため、短文・長文混在時の過剰パディングや OOM を防ぎます。
+>
+> **任意: BM25 ハイブリッド検索 (`ruri_v3_hybrid_lite.py`)**:
+> - 追加の任意依存として `uv pip install bm25s` を導入すると、`RuriV3HybridLite` による Dense + BM25 ハイブリッド検索が利用できます（`bm25s` は `index()` 呼び出し時に遅延 import されます）。
 
 ---
 
@@ -248,6 +252,7 @@ docker compose --profile gpu up -d --build
 | 変数名 | デフォルト値 | 説明 |
 |---|---|---|
 | `EMBED_REPO_ID` | `Chottokun/ruri-v3-30m-lite` | Embedding モデルの HF リポジトリ |
+| `EMBED_PRECISION` | `auto` | `auto` / `fp32` / `fp16` / `int8_wo_fp16` / `int8_wo_fp32` / `int8_full` |
 | `EMBED_MAX_SEQ_LENGTH` | (空 = モデル設定 `8192`) | Embedding 既定最大長の上書き |
 | `RERANK_ENABLED` | `true` | Reranker をロードするかどうか |
 | `RERANK_REPO_ID` | `Chottokun/ruri-v3-reranker-310m-lite` | Reranker モデルの HF リポジトリ |

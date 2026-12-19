@@ -56,6 +56,7 @@ embedding-sentencepiece-lite/
 ├── dist_assets/               # Deployment assets for Hugging Face Model Hub
 │   ├── README.md              # Model card for Hugging Face
 │   ├── ruri_v3_lite.py        # Embedding wrapper module (zero torch, LiteEmbedder alias support)
+│   ├── ruri_v3_hybrid_lite.py # Optional BM25 hybrid search wrapper (lazy-imports bm25s)
 │   ├── ruri_v3_reranker_lite.py # Reranker wrapper module (zero torch)
 │   ├── ruri_v3_30m.spm.fb     # FlatBuffers-format tokenizer dictionary (4.57MB)
 │   ├── tokenizer.model        # Original SentencePiece model
@@ -173,6 +174,9 @@ print(f"Query vs Osaka: {similarities[1]:.4f}")
 > - The default sequence length is driven by `max_seq_length` in `lite_config.json` (**8192** for `ruri-v3`, automatically clamped to `512` for `multilingual-e5-base` and `2048` for `embeddinggemma-2`).
 > - You can configure `max_length` in 3 ways: at initialization (`LiteEmbedder(..., max_seq_length=2048)`), via attribute (`model.max_seq_length = 1024`), or per call (`model.encode(..., max_length=512)`).
 > - Inputs exceeding `batch_size` are sorted by token length during inference and restored to original order, preventing excessive padding and OOM on mixed-length batches.
+>
+> **Optional: BM25 Hybrid Search (`ruri_v3_hybrid_lite.py`)**:
+> - If you optionally install `bm25s` via `uv pip install bm25s`, you can combine dense embeddings with BM25 using `RuriV3HybridLite` (`bm25s` is lazily imported inside `index()`).
 
 ---
 
@@ -247,6 +251,7 @@ docker compose --profile gpu up -d --build
 | Variable | Default | Description |
 |---|---|---|
 | `EMBED_REPO_ID` | `Chottokun/ruri-v3-30m-lite` | Hugging Face repo for Embedding model |
+| `EMBED_PRECISION` | `auto` | `auto` / `fp32` / `fp16` / `int8_wo_fp16` / `int8_wo_fp32` / `int8_full` |
 | `EMBED_MAX_SEQ_LENGTH` | (empty = model default `8192`) | Override default embedding max length |
 | `RERANK_ENABLED` | `true` | Enable or disable loading the reranker |
 | `RERANK_REPO_ID` | `Chottokun/ruri-v3-reranker-310m-lite` | Hugging Face repo for Reranker model |

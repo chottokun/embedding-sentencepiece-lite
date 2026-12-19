@@ -69,12 +69,17 @@ async def lifespan(_app: FastAPI):
             logger.warning("onnxruntime.preload_dlls() skipped: %s", exc)
 
     embed_repo = os.environ.get("EMBED_REPO_ID", "Chottokun/ruri-v3-30m-lite").strip()
+    embed_precision = os.environ.get("EMBED_PRECISION", "auto").strip() or "auto"
     embed_max_len = _env_int("EMBED_MAX_SEQ_LENGTH")
-    logger.info("Loading embedder: repo_id=%s device=%s max_seq_length=%s", embed_repo, device, embed_max_len)
+    logger.info(
+        "Loading embedder: repo_id=%s device=%s precision=%s max_seq_length=%s",
+        embed_repo, device, embed_precision, embed_max_len,
+    )
     _state["embed_repo_id"] = embed_repo
     _state["embedder"] = RuriV3Lite(
         repo_id=embed_repo,
         device=device,
+        precision=embed_precision,
         max_seq_length=embed_max_len,
     )
 
@@ -149,11 +154,14 @@ def health() -> Dict[str, Any]:
     return {
         "status": "ok",
         "embed_model": _state["embed_repo_id"],
+        "embed_precision": getattr(embedder, "precision", None),
+        "embed_model_filename": getattr(embedder, "model_filename", None),
         "embed_provider": embedder.session.get_providers()[0],
         "embed_dim": embedder.embedding_dim,
         "embed_max_seq_length": embedder.max_seq_length,
         "rerank_enabled": reranker is not None,
         "rerank_model": _state["rerank_repo_id"],
+        "rerank_precision": getattr(reranker, "precision", None) if reranker is not None else None,
         "rerank_provider": reranker.session.get_providers()[0] if reranker is not None else None,
         "rerank_max_length": reranker.max_length if reranker is not None else None,
     }
