@@ -9,8 +9,13 @@ AutoTokenizer と SentencePiece モデル自体から実測して lite_config.js
 書き出された ONNX は SentencePiece ネイティブの ID 空間で動作する
 (HF 側の ID 空間と異なるモデルでは、埋め込み行列の行を置換して吸収する)。
 
+ruri-v3 系では CPU 向け量子化モデルとして INT8_Wo_FP16 (attn.Wo / mlp.Wo を
+動的 INT8 対象から除外し、除外重みを FP16 格納 + Cast(to=FLOAT) で圧縮) を生成し、
+コサイン類似度ゲート付きで INT8_Full の可否も自動判定して lite_config.json に記録する。
+
 使用例:
   uv run python scripts/build_and_export.py --model 70m
+  uv run python scripts/build_and_export.py --model 70m --skip-int8
   uv run python scripts/build_and_export.py --model e5-base
   uv run python scripts/build_and_export.py --model gemma2 --out-root ~/lite_factory_outputs
   uv run python scripts/build_and_export.py --all
@@ -27,7 +32,37 @@ import sentencepiece as sp_lib
 from onnxconverter_common import float16
 from transformers import AutoModel, AutoTokenizer
 from huggingface_hub import hf_hub_download
-from onnx_utils import cleanup_external_data, sanitize_fp16_cast_nodes, verify_inline_onnx
+from onnx_utils import (
+    build_weight_name_map,
+    cleanup_external_data,
+    evaluate_onnx_cosine,
+    find_ffn_intermediate_matmul_nodes,
+    find_wo_matmul_nodes,
+    quantize_dynamic_int8,
+    sanitize_fp16_cast_nodes,
+    verify_inline_onnx,
+)
+
+# INT8 量子化後のコサイン類似度検証に使う代表プローブ文 (14文: 日英・短長・数値/コード混在)
+# role は "query" / "passage" / "raw" で、モデル別接頭辞 (cfg の query_prefix / passage_prefix) を付与する
+QUANT_PROBE_ITEMS = [
+    ("query", "日本の首都はどこですか？"),
+    ("passage", "日本の首都は東京都であり、政治・経済・文化の中心地です。"),
+    ("query", "What is the capital of France?"),
+    ("passage", "Paris is the capital and most populous city of France."),
+    ("query", "ONNX Runtime で CPU 推論を高速化する量子化手法について教えてください。"),
+    ("passage", "動的 INT8 量子化では、重みを QInt8 に圧縮しつつ活性値を推論時に量子化します。出力射影層を除外して精度崩壊を防げる場合があります。"),
+    ("passage", "自治体DX推進計画では、情報システムの標準化・共通化や行政手続きのオンライン化が進められています。一方で専門人材の不足や既存システムからの移行コストが課題として挙げられています。"),
+    ("query", "Python asyncio gather exception handling"),
+    ("passage", "def fetch_all(urls): return asyncio.gather(*[fetch(u) for u in urls], return_exceptions=True)"),
+    ("query", "2025年Q4の売上高は前年比何%増ですか？"),
+    ("passage", "2025年Q4の売上高は1,234,567千円（前年同期比+12.34%、営業利益率8.5%）でした。"),
+    ("query", "短文"),
+    ("passage", "OK."),
+    ("raw", "The quick brown fox jumps over the lazy dog. Embedding models map natural language into dense vectors."),
+]
+# 後方互換 (テキストのみ参照される場合向け)
+QUANT_PROBE_TEXTS = [t for _, t in QUANT_PROBE_ITEMS]
 
 
 def _ruri_cfg(key: str) -> dict:
@@ -45,8 +80,21 @@ def _ruri_cfg(key: str) -> dict:
         "license": "apache-2.0",
         "export_target": "auto",
         "gpu_precision": "fp16",
+        "cpu_precision": "int8_wo_fp16",
         "allow_fp16": True,
         "fp16_cos_threshold": 0.995,
+        # ModernBERT は融合 Wqkv を持つため形状フォールバックを許可 (名前正規化対策)
+        "allow_wo_shape_fallback": True,
+        "allow_int8_wo_fp16": True,
+        "int8_wo_fp16_cos_threshold": 0.99,
+        # ruri の既知実績 mean 0.996〜0.999 を壊さない範囲で単発劣化を検知する下限値
+        "int8_wo_fp16_min_cos_threshold": 0.97,
+        "allow_int8_wo_fp32": False,
+        "int8_wo_fp32_cos_threshold": 0.99,
+        "int8_wo_fp32_min_cos_threshold": 0.97,
+        "allow_int8_full": True,
+        "int8_full_cos_threshold": 0.97,
+        "int8_full_min_cos_threshold": 0.92,
     }
 
 
@@ -69,8 +117,26 @@ MODEL_CONFIGS = {
         "license": "mit",
         "export_target": "auto",
         "gpu_precision": "fp16",
+        # Stage3 診断・JMTEB 再評価 (JSTS 1457, JaQKet 50q/1550d):
+        # Wo (24) のみ除外時は ΔR@10=-0.0400 / ΔNDCG@10=-0.0210 と未達だったが、
+        # FFN intermediate.dense (12) を追加除外 (計36ノード, FP16格納) した C1 で
+        # 327.2 MiB (FP32比 30.9%), mean_cos=0.995529 / min_cos=0.994074 (34文),
+        # ΔSpearman=-0.004432 / ΔR@10=-0.020000 / ΔNDCG@10=+0.003801 と全基準 PASS。
+        "cpu_precision": "int8_wo_fp16",
         "allow_fp16": True,
         "fp16_cos_threshold": 0.995,
+        # XLM-R は q/k/v/out が全て [H, H] のため形状フォールバックは禁止 (重みハッシュ照合を使用)
+        "allow_wo_shape_fallback": False,
+        "exclude_ffn_intermediate": True,
+        "allow_int8_wo_fp16": True,
+        "int8_wo_fp16_cos_threshold": 0.99,
+        "int8_wo_fp16_min_cos_threshold": 0.97,
+        "allow_int8_wo_fp32": False,
+        "int8_wo_fp32_cos_threshold": None,
+        "int8_wo_fp32_min_cos_threshold": None,
+        "allow_int8_full": False,
+        "int8_full_cos_threshold": None,
+        "int8_full_min_cos_threshold": None,
     },
     "gemma2": {
         "repo_id": "google/embeddinggemma-2",
@@ -92,8 +158,21 @@ MODEL_CONFIGS = {
         # Gemma 系は活性値のダイナミックレンジが広く、GPU (T4 等) の FP16 実行で
         # cos 0.870 まで劣化するため、既定の GPU 推論でも FP32 を強制する
         "gpu_precision": "fp32",
+        # 実測 (14文プローブ, 真の Wo=48ノード除外 / FP32保持): 378.1 MiB (FP32比 -63.6%),
+        # mean_cos=0.994678, min_cos=0.991243, CPU レイテンシ 1.23〜1.48x 高速化
+        "cpu_precision": "int8_wo_fp32",
         "allow_fp16": False,
         "fp16_cos_threshold": None,
+        "allow_wo_shape_fallback": False,
+        "allow_int8_wo_fp16": False,
+        "int8_wo_fp16_cos_threshold": None,
+        "int8_wo_fp16_min_cos_threshold": None,
+        "allow_int8_wo_fp32": True,
+        "int8_wo_fp32_cos_threshold": 0.99,
+        "int8_wo_fp32_min_cos_threshold": 0.97,
+        "allow_int8_full": False,
+        "int8_full_cos_threshold": None,
+        "int8_full_min_cos_threshold": None,
     },
 }
 
@@ -107,6 +186,7 @@ GLOBAL_WHEELS_DIR = os.path.join(BASE_DIST_DIR, "wheels")
 os.makedirs(BASE_DIST_DIR, exist_ok=True)
 os.makedirs(GLOBAL_WHEELS_DIR, exist_ok=True)
 os.makedirs(BUILD_DIR, exist_ok=True)
+
 
 def ensure_sentencepiece_tools_and_wheel():
     """sentencepiece_lite の C++ ツール (spm_to_fb) および Wheel をビルド (未作成時のみ)"""
@@ -243,7 +323,7 @@ class _PermutedBackboneWrapper(torch.nn.Module):
     XLM-R 系は position_ids を input_ids と padding_idx の比較から生成するため、
     埋め込み行列だけを SentencePiece ID 空間に置換すると、SP 空間で padding_idx と
     同じ値を持つトークン (例: e5 では <s>=1) が padding と誤認され、全トークンの
-    position がずれこ。そこで position_ids を「新しい pad id でマスクし、
+    position がずれる。そこで position_ids を「新しい pad id でマスクし、
     オフセットは HF 側 padding_idx」という元の意味論で明示的に計算して渡す。
     """
 
@@ -294,7 +374,48 @@ def _fetch_max_seq_length(repo_id: str, tokenizer=None, model=None):
     return None
 
 
-def export_model(model_key: str, spm_to_fb_bin: str, wheel_path: str, out_root: str = None):
+def _encode_probe_batch(
+    sp,
+    bos_id,
+    eos_id,
+    add_bos: bool,
+    add_eos: bool,
+    query_prefix: str = "",
+    passage_prefix: str = "",
+):
+    """モデル別接頭辞を付与して QUANT_PROBE_ITEMS を SentencePiece ID 列へ変換する。"""
+    batch = []
+    for role, text in QUANT_PROBE_ITEMS:
+        if role == "query":
+            full_text = query_prefix + text
+        elif role == "passage":
+            full_text = passage_prefix + text
+        else:
+            full_text = text
+        ids = list(sp.Encode(full_text))
+        if add_bos and bos_id is not None:
+            ids = [int(bos_id)] + ids
+        if add_eos and eos_id is not None:
+            ids = ids + [int(eos_id)]
+        batch.append(ids)
+    return batch
+
+
+def export_model(
+    model_key: str,
+    spm_to_fb_bin: str,
+    wheel_path: str,
+    out_root: str = None,
+    skip_int8: bool = False,
+    skip_int8_full: bool = False,
+    int8_wo_fp16_threshold: float = None,
+    int8_wo_fp16_min_threshold: float = None,
+    int8_wo_fp32_threshold: float = None,
+    int8_wo_fp32_min_threshold: float = None,
+    int8_full_threshold: float = None,
+    int8_full_min_threshold: float = None,
+    keep_failed_int8_full: bool = False,
+):
     cfg = MODEL_CONFIGS[model_key]
     repo_id = cfg["repo_id"]
     print(f"\n==================================================")
@@ -309,7 +430,7 @@ def export_model(model_key: str, spm_to_fb_bin: str, wheel_path: str, out_root: 
     shutil.copyfile(wheel_path, os.path.join(wheels_sub_dir, os.path.basename(wheel_path)))
 
     # 1. トークナイザ辞書の取得と FlatBuffers (.spm.fb) 変換
-    print(f"[{model_key}] 1/5: Tokenizer 辞書の取得と FlatBuffers 変換")
+    print(f"[{model_key}] 1/6: Tokenizer 辞書の取得と FlatBuffers 変換")
     dst_sp = os.path.join(out_dir, cfg["spm_filename"])
     if not os.path.exists(dst_sp):
         sp_path = hf_hub_download(repo_id=repo_id, filename=cfg["spm_filename"])
@@ -327,7 +448,7 @@ def export_model(model_key: str, spm_to_fb_bin: str, wheel_path: str, out_root: 
     print(f"FlatBuffers: {fb_path} ({os.path.getsize(fb_path):,} bytes)")
 
     # 2. 特殊トークンの実測 (ハードコード禁止: モデル側定義から引く)
-    print(f"[{model_key}] 2/5: 特殊トークンと ID 空間の実測")
+    print(f"[{model_key}] 2/6: 特殊トークンと ID 空間の実測")
     tokenizer = AutoTokenizer.from_pretrained(repo_id)
     tokenizer.save_pretrained(out_dir)
     if model_key == "30m" and not out_root:
@@ -341,7 +462,7 @@ def export_model(model_key: str, spm_to_fb_bin: str, wheel_path: str, out_root: 
     print(f"  SentencePiece: bos={sp.bos_id()} eos={sp.eos_id()} pad={sp.pad_id()} unk={sp.unk_id()}")
 
     # 3. FP32 ONNX エクスポート
-    print(f"[{model_key}] 3/5: FP32 ONNX エクスポート")
+    print(f"[{model_key}] 3/6: FP32 ONNX エクスポート")
     model = _load_hf_model(repo_id)
     model.eval()
 
@@ -419,10 +540,10 @@ def export_model(model_key: str, spm_to_fb_bin: str, wheel_path: str, out_root: 
                 node.attribute.remove(a)
     onnx.save(fp32_model, fp32_onnx_path, save_as_external_data=False)
     verify_inline_onnx(fp32_onnx_path)
-    print(f"FP32 ONNX ready: {fp32_onnx_path}")
+    print(f"FP32 ONNX ready: {fp32_onnx_path} ({os.path.getsize(fp32_onnx_path) / (1024 * 1024):.1f} MiB)")
 
     # 4. FP16 変換
-    print(f"[{model_key}] 4/5: FP16 ONNX 変換")
+    print(f"[{model_key}] 4/6: FP16 ONNX 変換")
     fp16_model = float16.convert_float_to_float16(
         fp32_model,
         keep_io_types=True,
@@ -435,10 +556,8 @@ def export_model(model_key: str, spm_to_fb_bin: str, wheel_path: str, out_root: 
     cleanup_external_data(fp16_onnx_path)
     onnx.save(fp16_model, fp16_onnx_path, save_as_external_data=False)
     verify_inline_onnx(fp16_onnx_path)
-    print(f"FP16 ONNX ready: {fp16_onnx_path} ({os.path.getsize(fp16_onnx_path):,} bytes)")
+    print(f"FP16 ONNX ready: {fp16_onnx_path} ({os.path.getsize(fp16_onnx_path) / (1024 * 1024):.1f} MiB)")
 
-    # 5. lite_config.json・ラッパー・README の配置
-    print(f"[{model_key}] 5/5: lite_config.json・ラッパーおよび README の配置")
     if permuted:
         lite_bos_id, lite_eos_id, lite_unk_id = sp.bos_id(), sp.eos_id(), sp.unk_id()
         lite_pad_id = new_pad_id
@@ -448,6 +567,258 @@ def export_model(model_key: str, spm_to_fb_bin: str, wheel_path: str, out_root: 
         lite_unk_id = tokenizer.unk_token_id
         lite_pad_id = tokenizer.pad_token_id if tokenizer.pad_token_id is not None else sp.pad_id()
 
+    # 5. CPU 向け INT8 量子化 (INT8_Wo_FP16 / INT8_Wo_FP32 およびゲート付き INT8_Full)
+    print(f"[{model_key}] 5/6: CPU 向け INT8 量子化とコサイン類似度検証")
+    quant_metadata = {}
+    onnx_int8_wo_fp16_name = None
+    onnx_int8_wo_fp32_name = None
+    onnx_int8_full_name = None
+    resolved_cpu_precision = "fp32"
+
+    do_int8_wo_fp16 = (not skip_int8) and bool(cfg.get("allow_int8_wo_fp16", False))
+    do_int8_wo_fp32 = (not skip_int8) and bool(cfg.get("allow_int8_wo_fp32", False))
+    do_int8_full = (not skip_int8) and (not skip_int8_full) and bool(cfg.get("allow_int8_full", False))
+
+    if do_int8_wo_fp16 or do_int8_wo_fp32 or do_int8_full:
+        probe_batch = _encode_probe_batch(
+            sp,
+            lite_bos_id,
+            lite_eos_id,
+            probe["add_bos"],
+            probe["add_eos"],
+            query_prefix=cfg.get("query_prefix", ""),
+            passage_prefix=cfg.get("passage_prefix", ""),
+        )
+        _cfg_obj = getattr(backbone, "config", None)
+        num_layers = (
+            getattr(_cfg_obj, "num_hidden_layers", None)
+            or getattr(_cfg_obj, "num_layers", None)
+            or getattr(_cfg_obj, "n_layers", None)
+        )
+        allow_shape_fb = bool(cfg.get("allow_wo_shape_fallback", False))
+
+        wo_nodes = []
+        inter_nodes = []
+        weight_map = None
+        if do_int8_wo_fp16 or do_int8_wo_fp32:
+            # 1) まず生のノード/initializer 名で検出する
+            raw_wo_nodes = find_wo_matmul_nodes(
+                fp32_model,
+                hidden_size=embedding_dim,
+                allow_shape_fallback=False,
+                expected_num_layers=num_layers,
+                strict_count_check=False,
+            )
+            raw_ok = bool(raw_wo_nodes)
+            if raw_ok and num_layers is not None:
+                expected_cnt = int(num_layers) * 2
+                raw_ok = len(raw_wo_nodes) == expected_cnt
+                if not raw_ok:
+                    print(
+                        f"  [info] 名前ベースの Wo 検出が件数不一致 "
+                        f"(検出={len(raw_wo_nodes)}, 期待={expected_cnt}) のため、"
+                        "重みハッシュ照合でパラメータ名を復元します"
+                    )
+            if raw_ok:
+                wo_nodes = raw_wo_nodes
+            else:
+                if not raw_wo_nodes:
+                    print("  [info] 名前ベースの Wo 検出が 0 件のため、重みハッシュ照合でパラメータ名を復元します")
+                weight_map = build_weight_name_map(backbone, fp32_model)
+                wo_nodes = find_wo_matmul_nodes(
+                    fp32_model,
+                    hidden_size=embedding_dim,
+                    allow_shape_fallback=allow_shape_fb,
+                    weight_name_map=weight_map,
+                    expected_num_layers=num_layers,
+                    strict_count_check=True,
+                )
+
+            if wo_nodes and bool(cfg.get("exclude_ffn_intermediate", False)):
+                inter_nodes = find_ffn_intermediate_matmul_nodes(fp32_model)
+                if not inter_nodes or (num_layers is not None and len(inter_nodes) != int(num_layers)):
+                    if weight_map is None:
+                        weight_map = build_weight_name_map(backbone, fp32_model)
+                    inter_nodes = find_ffn_intermediate_matmul_nodes(
+                        fp32_model, weight_name_map=weight_map
+                    )
+                if num_layers is not None and len(inter_nodes) != int(num_layers):
+                    print(
+                        f"  [warn] FFN intermediate 除外ノード数の不一致を検知: "
+                        f"検出={len(inter_nodes)}, 期待={num_layers}。Wo のみ除外で続行します。"
+                    )
+                    inter_nodes = []
+                else:
+                    print(f"  [info] FFN intermediate 層も除外対象に追加: {len(inter_nodes)} ノード")
+
+        exclude_nodes = sorted(set(wo_nodes) | set(inter_nodes))
+
+        for variant_key, enabled, compress_fp16, out_filename, mean_override, min_override, cfg_mean_key, cfg_min_key in (
+            (
+                "int8_wo_fp16",
+                do_int8_wo_fp16,
+                True,
+                "model_int8_wo_fp16.onnx",
+                int8_wo_fp16_threshold,
+                int8_wo_fp16_min_threshold,
+                "int8_wo_fp16_cos_threshold",
+                "int8_wo_fp16_min_cos_threshold",
+            ),
+            (
+                "int8_wo_fp32",
+                do_int8_wo_fp32,
+                False,
+                "model_int8_wo_fp32.onnx",
+                int8_wo_fp32_threshold,
+                int8_wo_fp32_min_threshold,
+                "int8_wo_fp32_cos_threshold",
+                "int8_wo_fp32_min_cos_threshold",
+            ),
+        ):
+            if not enabled:
+                continue
+            label = variant_key.upper()
+            if not exclude_nodes:
+                print(f"  [info] 有効な Wo MatMul ノード集合が得られないため {label} をスキップします")
+                continue
+            wo_thresh = mean_override if mean_override is not None else float(cfg.get(cfg_mean_key) or 0.99)
+            wo_min_thresh = min_override if min_override is not None else cfg.get(cfg_min_key)
+            variant_path = os.path.join(out_dir, out_filename)
+            stats = quantize_dynamic_int8(
+                fp32_onnx_path,
+                variant_path,
+                nodes_to_exclude=exclude_nodes,
+                compress_excluded_to_fp16=compress_fp16,
+            )
+            mean_cos, min_cos = evaluate_onnx_cosine(
+                fp32_onnx_path, variant_path, probe_batch, int(lite_pad_id), pooling=cfg.get("pooling", "mean")
+            )
+            size_mib = round(stats["size_bytes"] / (1024 * 1024), 2)
+            passed = (mean_cos >= wo_thresh) and (
+                wo_min_thresh is None or min_cos >= float(wo_min_thresh)
+            )
+            quant_metadata[variant_key] = {
+                "file": out_filename if passed else None,
+                "size_mib": size_mib,
+                "mean_cos": round(mean_cos, 6),
+                "min_cos": round(min_cos, 6),
+                "threshold": wo_thresh,
+                "min_threshold": float(wo_min_thresh) if wo_min_thresh is not None else None,
+                "wo_nodes_excluded": len(exclude_nodes),
+                "ffn_intermediate_excluded": bool(inter_nodes),
+                "wo_tensors_fp16": stats["fp16_compressed_tensors"],
+                "status": "passed" if passed else "rejected_below_threshold",
+            }
+            if passed:
+                if variant_key == "int8_wo_fp16":
+                    onnx_int8_wo_fp16_name = out_filename
+                else:
+                    onnx_int8_wo_fp32_name = out_filename
+                if cfg.get("cpu_precision") == variant_key:
+                    resolved_cpu_precision = variant_key
+                print(
+                    f"  {label} PASS: {size_mib:.1f} MiB | "
+                    f"mean_cos={mean_cos:.6f} min_cos={min_cos:.6f} "
+                    f"(除外={len(exclude_nodes)}, FP16化={stats['fp16_compressed_tensors']})"
+                )
+            else:
+                os.remove(variant_path)
+                print(
+                    f"  {label} REJECTED: mean_cos={mean_cos:.6f} (閾値>={wo_thresh}), "
+                    f"min_cos={min_cos:.6f} (下限>={wo_min_thresh}) のため削除しました (CPU 既定は fp32 を維持)"
+                )
+
+        if do_int8_full:
+            full_thresh = (
+                int8_full_threshold
+                if int8_full_threshold is not None
+                else float(cfg.get("int8_full_cos_threshold") or 0.97)
+            )
+            full_min_thresh = (
+                int8_full_min_threshold
+                if int8_full_min_threshold is not None
+                else cfg.get("int8_full_min_cos_threshold")
+            )
+            int8_full_path = os.path.join(out_dir, "model_int8_full.onnx")
+            stats_full = quantize_dynamic_int8(
+                fp32_onnx_path,
+                int8_full_path,
+                nodes_to_exclude=None,
+                compress_excluded_to_fp16=False,
+            )
+            mean_cos, min_cos = evaluate_onnx_cosine(
+                fp32_onnx_path, int8_full_path, probe_batch, int(lite_pad_id), pooling=cfg.get("pooling", "mean")
+            )
+            size_mib = round(stats_full["size_bytes"] / (1024 * 1024), 2)
+            passed = (mean_cos >= full_thresh) and (
+                full_min_thresh is None or min_cos >= float(full_min_thresh)
+            )
+            keep_file = passed or keep_failed_int8_full
+            quant_metadata["int8_full"] = {
+                "file": "model_int8_full.onnx" if keep_file else None,
+                "size_mib": size_mib,
+                "mean_cos": round(mean_cos, 6),
+                "min_cos": round(min_cos, 6),
+                "threshold": full_thresh,
+                "min_threshold": float(full_min_thresh) if full_min_thresh is not None else None,
+                "status": "passed" if passed else "rejected_below_threshold",
+            }
+            if passed:
+                onnx_int8_full_name = "model_int8_full.onnx"
+                print(
+                    f"  INT8_Full PASS: {size_mib:.1f} MiB | "
+                    f"mean_cos={mean_cos:.6f} min_cos={min_cos:.6f} (閾値 >= {full_thresh})"
+                )
+            else:
+                if keep_failed_int8_full:
+                    onnx_int8_full_name = "model_int8_full.onnx"
+                    print(
+                        f"  INT8_Full WARN: mean_cos={mean_cos:.6f} < {full_thresh} "
+                        f"(--keep-failed-int8-full 指定により保持)"
+                    )
+                else:
+                    os.remove(int8_full_path)
+                    print(
+                        f"  INT8_Full REJECTED: mean_cos={mean_cos:.6f} (閾値>={full_thresh}), "
+                        f"min_cos={min_cos:.6f} (下限>={full_min_thresh}) "
+                        f"(精度崩壊を検知したため model_int8_full.onnx を除外)"
+                    )
+    else:
+        print("  INT8 量子化はスキップされました")
+
+    # 6. lite_config.json・ラッパー・README の配置
+    print(f"[{model_key}] 6/6: lite_config.json・ラッパーおよび README の配置")
+    eff_int8_wo_fp16_th = (
+        int8_wo_fp16_threshold
+        if int8_wo_fp16_threshold is not None
+        else cfg.get("int8_wo_fp16_cos_threshold")
+    )
+    eff_int8_wo_fp16_min_th = (
+        int8_wo_fp16_min_threshold
+        if int8_wo_fp16_min_threshold is not None
+        else cfg.get("int8_wo_fp16_min_cos_threshold")
+    )
+    eff_int8_wo_fp32_th = (
+        int8_wo_fp32_threshold
+        if int8_wo_fp32_threshold is not None
+        else cfg.get("int8_wo_fp32_cos_threshold")
+    )
+    eff_int8_wo_fp32_min_th = (
+        int8_wo_fp32_min_threshold
+        if int8_wo_fp32_min_threshold is not None
+        else cfg.get("int8_wo_fp32_min_cos_threshold")
+    )
+    eff_int8_full_th = (
+        int8_full_threshold
+        if int8_full_threshold is not None
+        else cfg.get("int8_full_cos_threshold")
+    )
+    eff_int8_full_min_th = (
+        int8_full_min_threshold
+        if int8_full_min_threshold is not None
+        else cfg.get("int8_full_min_cos_threshold")
+    )
+
     lite_config = {
         "model_key": model_key,
         "base_model": repo_id,
@@ -455,6 +826,9 @@ def export_model(model_key: str, spm_to_fb_bin: str, wheel_path: str, out_root: 
         "spm_fb": cfg["fb_filename"],
         "onnx": "model.onnx",
         "onnx_fp16": "model_fp16.onnx",
+        "onnx_int8_wo_fp16": onnx_int8_wo_fp16_name,
+        "onnx_int8_wo_fp32": onnx_int8_wo_fp32_name,
+        "onnx_int8_full": onnx_int8_full_name,
         "bos_id": lite_bos_id,
         "eos_id": lite_eos_id,
         "pad_id": lite_pad_id,
@@ -468,9 +842,18 @@ def export_model(model_key: str, spm_to_fb_bin: str, wheel_path: str, out_root: 
         "license": cfg["license"],
         "token_id_space": "sentencepiece",
         "gpu_precision": cfg.get("gpu_precision", "fp16"),
+        "cpu_precision": resolved_cpu_precision,
         "allow_fp16": cfg.get("allow_fp16", True),
         "fp16_cos_threshold": cfg.get("fp16_cos_threshold", 0.995),
+        "int8_wo_fp16_cos_threshold": eff_int8_wo_fp16_th,
+        "int8_wo_fp16_min_cos_threshold": eff_int8_wo_fp16_min_th,
+        "int8_wo_fp32_cos_threshold": eff_int8_wo_fp32_th,
+        "int8_wo_fp32_min_cos_threshold": eff_int8_wo_fp32_min_th,
+        "int8_full_cos_threshold": eff_int8_full_th,
+        "int8_full_min_cos_threshold": eff_int8_full_min_th,
     }
+    if quant_metadata:
+        lite_config["quantization"] = quant_metadata
     max_seq_length = _fetch_max_seq_length(repo_id, tokenizer=tokenizer, model=model)
     if max_seq_length:
         lite_config["max_seq_length"] = max_seq_length
@@ -481,12 +864,18 @@ def export_model(model_key: str, spm_to_fb_bin: str, wheel_path: str, out_root: 
         )
     with open(os.path.join(out_dir, "lite_config.json"), "w", encoding="utf-8") as f:
         json.dump(lite_config, f, ensure_ascii=False, indent=2)
-    print(f"  lite_config.json: bos={lite_bos_id} eos={lite_eos_id} pad={lite_pad_id} unk={lite_unk_id}")
+    print(
+        f"  lite_config.json: bos={lite_bos_id} eos={lite_eos_id} pad={lite_pad_id} unk={lite_unk_id} "
+        f"cpu_precision={resolved_cpu_precision}"
+    )
 
     loader_src = os.path.join(BASE_DIST_DIR, "ruri_v3_lite.py")
+    hybrid_src = os.path.join(BASE_DIST_DIR, "ruri_v3_hybrid_lite.py")
     if cfg["family"] == "ruri-v3":
         shutil.copyfile(loader_src, os.path.join(out_dir, "ruri_v3_lite.py"))
-        readme_content = build_ruri_readme(model_key, cfg, wheel_path)
+        if os.path.exists(hybrid_src):
+            shutil.copyfile(hybrid_src, os.path.join(out_dir, "ruri_v3_hybrid_lite.py"))
+        readme_content = build_ruri_readme(model_key, cfg, wheel_path, lite_config)
         # LICENSE ファイルの配置
         shutil.copyfile("LICENSE", os.path.join(out_dir, "LICENSE"))
     else:
@@ -497,11 +886,37 @@ def export_model(model_key: str, spm_to_fb_bin: str, wheel_path: str, out_root: 
     with open(os.path.join(out_dir, "README.md"), "w", encoding="utf-8") as f:
         f.write(readme_content)
 
-    print(f"✨ {repo_id} ({model_key}) の資産生成が完了しました: {out_dir}")
+    print(f"完了: {repo_id} ({model_key}) の資産生成が完了しました: {out_dir}")
 
 
-def build_ruri_readme(model_key: str, cfg: dict, wheel_path: str) -> str:
+def build_ruri_readme(model_key: str, cfg: dict, wheel_path: str, lite_config: dict = None) -> str:
     repo_id = cfg["repo_id"]
+    lite_config = lite_config or {}
+    has_int8_wo = bool(lite_config.get("onnx_int8_wo_fp16"))
+    quant_section = ""
+    if has_int8_wo:
+        qinfo = (lite_config.get("quantization") or {}).get("int8_wo_fp16") or {}
+        size_note = f" ({qinfo['size_mib']:.1f} MiB, mean_cos={qinfo['mean_cos']:.5f})" if "size_mib" in qinfo else ""
+        quant_section = f"""
+## 精度モードの選択 (CPU / GPU)
+
+- GPU (CUDA CC >= 7.0): 既定で `model_fp16.onnx` を使用します。
+- CPU: 既定で `model_int8_wo_fp16.onnx`{size_note} を使用します (`attn.Wo` / `mlp.Wo` を INT8 量子化から除外して FP16 格納することで精度崩壊を防止)。
+- 明示指定する場合は `precision="fp32" | "fp16" | "int8_wo_fp16" | "int8_full"` を渡してください。
+
+```python
+# CPU 向け推奨 (INT8_Wo_FP16)
+model = RuriV3Lite(repo_id="Chottokun/ruri-v3-{model_key}-lite", device="cpu", precision="int8_wo_fp16")
+
+# 任意: bm25s を組み合わせたハイブリッド検索 (uv pip install bm25s)
+from ruri_v3_hybrid_lite import RuriV3HybridLite
+
+hybrid = RuriV3HybridLite(embedder=model)
+hybrid.index(["日本の首都は東京都です。", "大阪は関西地方の主要都市です。"])
+hits = hybrid.search("日本の首都はどこですか？", top_k=2, mode="strict_w80")
+```
+"""
+
     return f"""---
 license: apache-2.0
 language:
@@ -523,7 +938,7 @@ tags:
 ## インストール手順
 
 ```bash
-pip install https://huggingface.co/Chottokun/ruri-v3-{model_key}-lite/resolve/main/wheels/{os.path.basename(wheel_path)} onnxruntime numpy huggingface_hub
+uv pip install https://huggingface.co/Chottokun/ruri-v3-{model_key}-lite/resolve/main/wheels/{os.path.basename(wheel_path)} onnxruntime numpy huggingface_hub
 ```
 
 ## クイックスタート
@@ -532,7 +947,7 @@ pip install https://huggingface.co/Chottokun/ruri-v3-{model_key}-lite/resolve/ma
 from ruri_v3_lite import RuriV3Lite
 import numpy as np
 
-# インスタンス化
+# インスタンス化 (GPU は FP16、CPU は INT8_Wo_FP16 を自動選択)
 model = RuriV3Lite(repo_id="Chottokun/ruri-v3-{model_key}-lite")
 
 queries = ["検索クエリ: 日本の首都はどこですか？"]
@@ -548,10 +963,10 @@ similarities = np.dot(q_emb, d_emb.T)[0]
 print(f"クエリ vs 東京: {{similarities[0]:.4f}}")
 print(f"クエリ vs 大阪: {{similarities[1]:.4f}}")
 ```
-
+{quant_section}
 ---
 
-## ⚖️ License & Redistribution Terms (Apache License, Version 2.0)
+## License & Redistribution Terms (Apache License, Version 2.0)
 
 This model repository, converted binaries, and wrapper scripts are distributed under the **Apache License, Version 2.0** (the "License"). You may not use these files except in compliance with the License. You may obtain a copy of the License at:
 
@@ -566,9 +981,9 @@ Unless required by applicable law or agreed to in writing, software distributed 
    - **Copyright**: Copyright 2024 Hayato Tsukagoshi and Ryohei Sasano (Nagoya University NLP Laboratory)
    - **License**: [Apache License, Version 2.0](https://www.apache.org/licenses/LICENSE-2.0)
    - **Prominent Notice of Modification (Section 4b)**:
-     - Converted original PyTorch Safetensors weights into ONNX (FP32) and FP16 formats.
+     - Converted original PyTorch Safetensors weights into ONNX (FP32, FP16, and INT8_Wo_FP16) formats.
      - Converted official SentencePiece model into FlatBuffers serialization format (`.spm.fb`).
-     - Added independent inference implementation (`ruri_v3_lite.py`) decoupling from PyTorch and Transformers.
+     - Added independent inference implementation (`ruri_v3_lite.py`) and optional BM25 hybrid wrapper (`ruri_v3_hybrid_lite.py`) decoupling from PyTorch and Transformers.
 
 2. **Tokenizer Engine**:
    - **Library**: [Google SentencePiece Lite](https://google.github.io/sentencepiece/lite/)
@@ -578,7 +993,7 @@ Unless required by applicable law or agreed to in writing, software distributed 
    - **Prominent Notice of Modification (Section 4b)**:
      - Built and packaged as a standalone C++20 Python wheel with Safe Boundary Pre-tokenization (SBP) support.
 
-### 📚 Citations
+### Citations
 
 #### Ruri (Embedding Model)
 ```bibtex
@@ -611,7 +1026,7 @@ Unless required by applicable law or agreed to in writing, software distributed 
 
 ---
 
-## 📄 License File
+## License File
 A full copy of the license is included in [LICENSE](LICENSE).
 """
 
@@ -689,8 +1104,17 @@ def build_generic_readme(model_key: str, cfg: dict, wheel_path: str, lite_config
     credits = UPSTREAM_CREDITS.get(cfg["family"], {})
     license_name = "MIT License" if cfg["license"] == "mit" else "Apache License, Version 2.0"
 
+    exported_formats = ["FP32", "FP16"]
+    if lite_config.get("onnx_int8_wo_fp16"):
+        exported_formats.append("INT8_Wo_FP16")
+    if lite_config.get("onnx_int8_wo_fp32"):
+        exported_formats.append("INT8_Wo_FP32")
+    if lite_config.get("onnx_int8_full"):
+        exported_formats.append("INT8_Full")
+    formats_str = ", ".join(exported_formats)
+
     modifications = [
-        "Converted original PyTorch Safetensors weights into ONNX (FP32) and FP16 formats (single-file, no external weight data).",
+        f"Converted original PyTorch Safetensors weights into ONNX ({formats_str}) formats (single-file, no external weight data).",
         "Converted official SentencePiece model into FlatBuffers serialization format (`.spm.fb`).",
         "Added independent inference implementation (`lite_embed.py`) decoupling from PyTorch and Transformers.",
         "Special token IDs and BOS/EOS behavior were measured from the upstream tokenizer at build time and recorded in `lite_config.json` (no hardcoding).",
@@ -706,7 +1130,29 @@ def build_generic_readme(model_key: str, cfg: dict, wheel_path: str, lite_config
         )
     mod_lines = "\n".join(f"     - {m}" for m in modifications)
     citation = credits.get("citation", "")
-    citation_block = f"\n### 📚 Citation\n\n{citation}\n" if citation else ""
+    citation_block = f"\n### Citation\n\n{citation}\n" if citation else ""
+
+    cpu_prec = lite_config.get("cpu_precision", "fp32")
+    qmeta = lite_config.get("quantization") or {}
+    cpu_note = f"- CPU 既定精度ポリシー (`cpu_precision`): `{cpu_prec}`"
+    if cpu_prec in qmeta and "size_mib" in qmeta[cpu_prec]:
+        qi = qmeta[cpu_prec]
+        cpu_note += f" ({qi['size_mib']:.1f} MiB, mean_cos={qi['mean_cos']:.5f}, min_cos={qi['min_cos']:.5f})"
+    if cpu_prec != "fp32":
+        cpu_note += '（厳密な FP32 精度が必要な場合は `precision="fp32"` を指定してください）'
+    else:
+        opt_in_int8 = [
+            p
+            for p, k in (
+                ("int8_wo_fp16", "onnx_int8_wo_fp16"),
+                ("int8_wo_fp32", "onnx_int8_wo_fp32"),
+                ("int8_full", "onnx_int8_full"),
+            )
+            if lite_config.get(k)
+        ]
+        if opt_in_int8:
+            opts = " / ".join(f'`precision="{p}"`' for p in opt_in_int8)
+            cpu_note += f"（軽量化が必要な場合は opt-in として {opts} を利用できます）"
 
     return f"""---
 license: {cfg['license']}
@@ -727,9 +1173,9 @@ tags:
 ## インストール手順
 
 ```bash
-pip install https://huggingface.co/{hf_repo_id}/resolve/main/wheels/{os.path.basename(wheel_path)} onnxruntime numpy huggingface_hub
+uv pip install https://huggingface.co/{hf_repo_id}/resolve/main/wheels/{os.path.basename(wheel_path)} onnxruntime numpy huggingface_hub
 # ローカルの wheel を使う場合:
-# pip install wheels/{os.path.basename(wheel_path)} onnxruntime numpy huggingface_hub
+# uv pip install wheels/{os.path.basename(wheel_path)} onnxruntime numpy huggingface_hub
 ```
 
 ## クイックスタート
@@ -756,11 +1202,12 @@ print(f"クエリ vs 大阪: {{similarities[1]:.4f}}")
 - クエリ接頭辞: `{cfg['query_prefix']}`
 - 文書接頭辞: `{cfg['passage_prefix']}`
 - GPU 既定精度ポリシー (`gpu_precision`): `{lite_config.get('gpu_precision', 'fp16')}` (`allow_fp16={lite_config.get('allow_fp16', True)}`)
+{cpu_note}
 - 特殊トークン (BOS={lite_config['bos_id']}, EOS={lite_config['eos_id']}, PAD={lite_config['pad_id']}) と付与条件は `lite_config.json` に記録されています。
 
 ---
 
-## ⚖️ License
+## License
 
 - **Base Embedding Model**: [{repo_id}](https://huggingface.co/{repo_id})
   - {credits.get('copyright', '')}
@@ -798,15 +1245,38 @@ def main():
     parser.add_argument("--model", choices=list(MODEL_CONFIGS.keys()), default="70m", help="対象モデル")
     parser.add_argument("--all", action="store_true", help="ruri-v3 の 70m/130m/310m を一括生成 (従来互換)")
     parser.add_argument("--out-root", default=None, help="出力先ルート (既定: dist_assets)")
+    parser.add_argument("--skip-int8", action="store_true", help="INT8 量子化ステップをスキップする (FP32/FP16 のみ生成)")
+    parser.add_argument("--skip-int8-full", action="store_true", help="INT8_Full をスキップし INT8_Wo_FP16 / INT8_Wo_FP32 のみ生成する")
+    parser.add_argument("--int8-wo-fp16-threshold", type=float, default=None, help="INT8_Wo_FP16 の平均 cos 合格閾値 (既定: 0.99)")
+    parser.add_argument("--int8-wo-fp16-min-threshold", type=float, default=None, help="INT8_Wo_FP16 の最小 cos 下限閾値 (既定: モデル設定値)")
+    parser.add_argument("--int8-wo-fp32-threshold", type=float, default=None, help="INT8_Wo_FP32 の平均 cos 合格閾値 (既定: 0.99)")
+    parser.add_argument("--int8-wo-fp32-min-threshold", type=float, default=None, help="INT8_Wo_FP32 の最小 cos 下限閾値 (既定: モデル設定値)")
+    parser.add_argument("--int8-full-threshold", type=float, default=None, help="INT8_Full の平均 cos 合格閾値 (既定: 0.97)")
+    parser.add_argument("--int8-full-min-threshold", type=float, default=None, help="INT8_Full の最小 cos 下限閾値 (既定: モデル設定値)")
+    parser.add_argument("--keep-failed-int8-full", action="store_true", help="閾値未満の model_int8_full.onnx も削除せず保持する")
     args = parser.parse_args()
 
     spm_to_fb_bin, wheel_path = ensure_sentencepiece_tools_and_wheel()
 
+    export_kwargs = dict(
+        out_root=args.out_root,
+        skip_int8=args.skip_int8,
+        skip_int8_full=args.skip_int8_full,
+        int8_wo_fp16_threshold=args.int8_wo_fp16_threshold,
+        int8_wo_fp16_min_threshold=args.int8_wo_fp16_min_threshold,
+        int8_wo_fp32_threshold=args.int8_wo_fp32_threshold,
+        int8_wo_fp32_min_threshold=args.int8_wo_fp32_min_threshold,
+        int8_full_threshold=args.int8_full_threshold,
+        int8_full_min_threshold=args.int8_full_min_threshold,
+        keep_failed_int8_full=args.keep_failed_int8_full,
+    )
+
     if args.all:
         for k in ["70m", "130m", "310m"]:
-            export_model(k, spm_to_fb_bin, wheel_path, out_root=args.out_root)
+            export_model(k, spm_to_fb_bin, wheel_path, **export_kwargs)
     else:
-        export_model(args.model, spm_to_fb_bin, wheel_path, out_root=args.out_root)
+        export_model(args.model, spm_to_fb_bin, wheel_path, **export_kwargs)
+
 
 if __name__ == "__main__":
     main()

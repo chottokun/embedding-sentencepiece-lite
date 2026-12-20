@@ -3,8 +3,9 @@
 ## Strict Constraints
 - **Package Manager**: All executions and installations must use `uv`. Direct usage of `pip` or `conda` is forbidden.
 - **Runtime Isolation**:
-  - `dist_assets/ruri_v3_lite.py`, `dist_assets/ruri_v3_reranker_lite.py`, and `server/app.py` must NEVER import `torch` or `transformers`.
+  - `dist_assets/ruri_v3_lite.py`, `dist_assets/ruri_v3_hybrid_lite.py`, `dist_assets/ruri_v3_reranker_lite.py`, and `server/app.py` must NEVER import `torch` or `transformers`.
   - Allowed runtime dependencies: `sentencepiece_lite`, `onnxruntime` / `onnxruntime-gpu`, `numpy`, `huggingface_hub` (plus `fastapi` / `uvicorn` for `server/app.py`).
+  - Optional dependency: `dist_assets/ruri_v3_hybrid_lite.py` only may use `bm25s` as an optional dependency (lazy import inside `index()` required).
 - **Inference Separation**:
   - CPU: Tokenization via `sentencepiece_lite` (BOS/EOS injection, padding, truncation).
   - GPU/CPU: Matrix multiplication via `onnxruntime`.
@@ -33,6 +34,7 @@
 - `scripts/test_inference.py`: Verification script executing `dist_assets/ruri_v3_lite.py` under various text inputs.
 - `scripts/test_max_length.py`: Offline unit tests for configurable `max_length` (8k embed / 2k rerank), clamping, and length-sorted batching.
 - `dist_assets/ruri_v3_lite.py`: Self-contained embedding wrapper class for end-users (default `8192` via `lite_config.json`).
+- `dist_assets/ruri_v3_hybrid_lite.py`: Optional zero-torch BM25 + Dense hybrid search wrapper (lazy-imports `bm25s`).
 - `dist_assets/ruri_v3_reranker_lite.py`: Self-contained reranker wrapper class for end-users (default `2048`, max `8192` via `lite_config.json`).
 - `server/app.py`: Zero-Torch FastAPI inference server (`/health`, `/v1/embeddings`, `/v1/rerank`).
 - `Dockerfile` & `docker-compose.yml`: Containerized deployment definitions (CPU default and `--profile gpu`).
@@ -60,11 +62,18 @@ uv run --with "transformers" --with "sentencepiece" python scripts/export_tokeni
 
 ### 3. Asset Build & Export
 ```bash
-# PyTorch 2.14+ ONNX exporter requires onnxscript and sentencepiece
-uv run --with "torch" --with "transformers" --with "onnx" --with "onnxscript" --with "onnxconverter-common" --with "sentencepiece" --with "build" --with "huggingface_hub" python scripts/build_and_export.py --model 70m
+# PyTorch 2.14+ ONNX exporter requires onnxscript and sentencepiece.
+# Dynamic INT8 quantization and cos verification require onnxruntime.
+# First-time sentencepiece_lite wheel/tool build requires cmake (if not installed on host),
+# plus wheel and setuptools for `python -m build --wheel --no-isolation`.
+uv run --with "cmake" --with "wheel" --with "setuptools" --with "torch" --with "transformers" --with "onnx" --with "onnxscript" --with "onnxconverter-common" --with "onnxruntime" --with "numpy" --with "sentencepiece" --with "build" --with "huggingface_hub" python scripts/build_and_export.py --model 70m
 
-# For embeddinggemma-2 (requires latest transformers with embedding_gemma2 support):
-uv run --with "git+https://github.com/huggingface/transformers.git" --with "torch" --with "onnx" --with "onnxscript" --with "onnxconverter-common" --with "sentencepiece" --with "build" --with "huggingface_hub" python scripts/build_and_export.py --model gemma2
+# Example: multilingual-e5-base (exports FP32, FP16, and INT8_Wo_FP16)
+uv run --with "cmake" --with "wheel" --with "setuptools" --with "torch" --with "transformers" --with "onnx" --with "onnxscript" --with "onnxconverter-common" --with "onnxruntime" --with "numpy" --with "sentencepiece" --with "build" --with "huggingface_hub" python scripts/build_and_export.py --model e5-base
+
+# For embeddinggemma-2 (requires transformers with embedding_gemma2 support; exports FP32, FP16, and INT8_Wo_FP32):
+uv run --with "cmake" --with "wheel" --with "setuptools" --with "torch" --with "transformers" --with "onnx" --with "onnxscript" --with "onnxconverter-common" --with "onnxruntime" --with "numpy" --with "sentencepiece" --with "build" --with "huggingface_hub" python scripts/build_and_export.py --model gemma2
+# If your resolved transformers release lacks embedding_gemma2, replace "transformers" with "git+https://github.com/huggingface/transformers.git".
 ```
 
 ### 3.5 Lite Set Verification (Tokenizer + FP32/FP16 Gate + Offline Smoke)

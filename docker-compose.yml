@@ -10,6 +10,7 @@ services:
       - "127.0.0.1:8000:8000"
     environment:
       EMBED_REPO_ID: ${EMBED_REPO_ID:-Chottokun/ruri-v3-30m-lite}
+      EMBED_PRECISION: ${EMBED_PRECISION:-auto}
       EMBED_MAX_SEQ_LENGTH: ${EMBED_MAX_SEQ_LENGTH:-}
       RERANK_ENABLED: ${RERANK_ENABLED:-true}
       RERANK_REPO_ID: ${RERANK_REPO_ID:-Chottokun/ruri-v3-reranker-310m-lite}
@@ -34,6 +35,7 @@ services:
       - "127.0.0.1:8000:8000"
     environment:
       EMBED_REPO_ID: ${EMBED_REPO_ID:-Chottokun/ruri-v3-30m-lite}
+      EMBED_PRECISION: ${EMBED_PRECISION:-auto}
       EMBED_MAX_SEQ_LENGTH: ${EMBED_MAX_SEQ_LENGTH:-}
       RERANK_ENABLED: ${RERANK_ENABLED:-true}
       RERANK_REPO_ID: ${RERANK_REPO_ID:-Chottokun/ruri-v3-reranker-310m-lite}

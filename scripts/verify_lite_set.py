@@ -1,16 +1,16 @@
 """lite セットの検証スクリプト
 
-生成された lite セット (model.onnx + model_fp16.onnx + .spm.fb + loader + lite_config.json) について、
+生成された lite セット (model.onnx + model_fp16.onnx + [model_int8_wo_fp16.onnx / model_int8_wo_fp32.onnx / model_int8_full.onnx] + .spm.fb + loader + lite_config.json) について、
 1. ローダーのトークン ID 列が SentencePiece 生 ID + 実測済み BOS/EOS と一致すること
 2. 埋め込み (FP32) が参照実装 (sentence-transformers または AutoModel, FP32) とコサイン類似度で一致すること
-3. FP16 経路の精度検証 (モデル別しきい値) およびモデル別 GPU 精度ポリシー (allow_fp16 / gpu_precision) が正しく機能すること
+3. FP16 経路・GPU/CPU 精度ポリシーおよび INT8_Wo_FP16 / INT8_Wo_FP32 / INT8_Full 経路の精度検証が正しく機能すること
 4. HF_HUB_OFFLINE=1 の別プロセスでも Hub を呼ばずに埋め込みが生成でき、通常時と一致すること
 を検証する。PyTorch / Transformers はこの検証側でのみ使用する。
 
 使用例:
   uv run python scripts/verify_lite_set.py \
-    --model-dir ./dist_assets/multilingual_e5_base \
-    --base-model intfloat/multilingual-e5-base
+    --model-dir ./dist_assets/ruri_v3_70m \
+    --base-model cl-nagoya/ruri-v3-70m
 """
 import argparse
 import importlib.util
@@ -30,6 +30,9 @@ SAMPLES = [
 ]
 THRESHOLD = 0.999
 DEFAULT_FP16_THRESHOLD = 0.995
+DEFAULT_INT8_WO_FP16_THRESHOLD = 0.990
+DEFAULT_INT8_WO_FP32_THRESHOLD = 0.990
+DEFAULT_INT8_FULL_THRESHOLD = 0.970
 
 
 def find_loader_path(model_dir: str) -> str:
@@ -185,6 +188,7 @@ def main() -> int:
             "passage_prefix": "文章: ",
             "embedding_dim": None,
             "gpu_precision": "fp16",
+            "cpu_precision": "fp32",
             "allow_fp16": True,
             "fp16_cos_threshold": DEFAULT_FP16_THRESHOLD,
         }
@@ -192,7 +196,8 @@ def main() -> int:
     print(
         f"lite_config: bos={cfg['bos_id']} eos={cfg['eos_id']} pad={cfg['pad_id']} "
         f"add_bos={cfg['add_bos']} add_eos={cfg['add_eos']} dim={cfg.get('embedding_dim')} "
-        f"gpu_precision={cfg.get('gpu_precision', 'fp16')} allow_fp16={cfg.get('allow_fp16', True)}"
+        f"gpu_precision={cfg.get('gpu_precision', 'fp16')} cpu_precision={cfg.get('cpu_precision', 'fp32')} "
+        f"allow_fp16={cfg.get('allow_fp16', True)}"
     )
 
     # --- 1. トークナイザ検証 (SentencePiece 生 ID + BOS/EOS) ---
@@ -208,7 +213,8 @@ def main() -> int:
     sp.Load(sp_path)
 
     mod = load_loader_module(model_dir)
-    lite = mod.LiteEmbedder(model_dir=model_dir, device="cpu")
+    lite_fp32 = mod.LiteEmbedder(model_dir=model_dir, device="cpu", force_fp32=True)
+    lite_cpu_default = mod.LiteEmbedder(model_dir=model_dir, device="cpu")
 
     tok_ok = True
     for text in SAMPLES:
@@ -217,7 +223,7 @@ def main() -> int:
             expected = [cfg["bos_id"]] + expected
         if cfg["add_eos"]:
             expected = expected + [cfg["eos_id"]]
-        got = lite.tokenizer.encode(text)
+        got = lite_fp32.tokenizer.encode(text)
         got = ([cfg["bos_id"]] if cfg["add_bos"] else []) + got + ([cfg["eos_id"]] if cfg["add_eos"] else [])
         match = got == expected
         tok_ok = tok_ok and match
@@ -227,11 +233,12 @@ def main() -> int:
     # --- 2. 埋め込み検証 (FP32 vs 参照 FP32) ---
     ref = load_reference_model(args.base_model)
 
-    lite_raw_emb = lite.encode(SAMPLES)
+    lite_fp32_raw_emb = lite_fp32.encode(SAMPLES)
+    lite_default_raw_emb = lite_cpu_default.encode(SAMPLES)
     cases = [
-        ("query", [cfg["query_prefix"] + s for s in SAMPLES], lite.encode_query(SAMPLES)),
-        ("passage", [cfg["passage_prefix"] + s for s in SAMPLES], lite.encode_passages(SAMPLES)),
-        ("raw", SAMPLES, lite_raw_emb),
+        ("query", [cfg["query_prefix"] + s for s in SAMPLES], lite_fp32.encode_query(SAMPLES)),
+        ("passage", [cfg["passage_prefix"] + s for s in SAMPLES], lite_fp32.encode_passages(SAMPLES)),
+        ("raw", SAMPLES, lite_fp32_raw_emb),
     ]
     ref_cache = {}
     all_ok = tok_ok
@@ -244,7 +251,7 @@ def main() -> int:
             all_ok = all_ok and ok
             print(f"  [{name}:fp32] cos={c:.6f} {'OK ' if ok else 'NG '} {text[:24]}...")
 
-    # --- 3. FP16 経路および GPU 精度ポリシー検証 ---
+    # --- 3. FP16 / INT8 経路および精度ポリシー検証 ---
     allow_fp16 = bool(cfg.get("allow_fp16", True)) and (cfg.get("gpu_precision", "fp16") == "fp16")
     fp16_threshold = (
         args.fp16_threshold
@@ -277,6 +284,25 @@ def main() -> int:
         f"{'OK ' if policy_ok else 'NG '}"
     )
 
+    # 3-a2. CPU 既定精度ポリシー検証
+    expected_cpu_prec = str(cfg.get("cpu_precision") or "fp32").lower()
+    actual_cpu_prec = getattr(lite_cpu_default, "precision", None)
+    cpu_file_key = {
+        "fp32": "onnx",
+        "fp16": "onnx_fp16",
+        "int8_wo_fp16": "onnx_int8_wo_fp16",
+        "int8_wo_fp32": "onnx_int8_wo_fp32",
+        "int8_full": "onnx_int8_full",
+    }.get(expected_cpu_prec, "onnx")
+    expected_cpu_file = cfg.get(cpu_file_key) or "model.onnx"
+    actual_cpu_file = getattr(lite_cpu_default, "model_filename", None)
+    cpu_policy_ok = (actual_cpu_prec == expected_cpu_prec) and (actual_cpu_file == expected_cpu_file)
+    all_ok = all_ok and cpu_policy_ok
+    print(
+        f"  [policy:CPU] selected={actual_cpu_prec}({actual_cpu_file}) "
+        f"expected={expected_cpu_prec}({expected_cpu_file}) {'OK ' if cpu_policy_ok else 'NG '}"
+    )
+
     # 3-b. model_fp16.onnx 経路のコサイン類似度チェック (CC >= 7.0 の GPU があれば CUDA、なければ CPU)
     fp16_onnx_path = os.path.join(model_dir, cfg.get("onnx_fp16") or "model_fp16.onnx")
     if os.path.exists(fp16_onnx_path):
@@ -307,13 +333,68 @@ def main() -> int:
         print(f"  [fp16] NG: allow_fp16=True ですが {fp16_onnx_path} が存在しません")
         all_ok = False
 
+    # 3-c. INT8_Wo_FP16 / INT8_Wo_FP32 / INT8_Full 経路の検証 (ファイル存在時)
+    for prec_key, cfg_file_key, thresh_key, min_thresh_key, default_thresh in (
+        ("int8_wo_fp16", "onnx_int8_wo_fp16", "int8_wo_fp16_cos_threshold", "int8_wo_fp16_min_cos_threshold", DEFAULT_INT8_WO_FP16_THRESHOLD),
+        ("int8_wo_fp32", "onnx_int8_wo_fp32", "int8_wo_fp32_cos_threshold", "int8_wo_fp32_min_cos_threshold", DEFAULT_INT8_WO_FP32_THRESHOLD),
+    ):
+        int8_wo_name = cfg.get(cfg_file_key)
+        if not int8_wo_name:
+            continue
+        int8_wo_path = os.path.join(model_dir, int8_wo_name)
+        if os.path.exists(int8_wo_path):
+            int8_wo_thresh = float(cfg.get(thresh_key) or default_thresh)
+            int8_wo_min_thresh = cfg.get(min_thresh_key)
+            lite_int8_wo = mod.LiteEmbedder(model_dir=model_dir, device="cpu", precision=prec_key)
+            for name, emb in (
+                ("query", lite_int8_wo.encode_query(SAMPLES)),
+                ("passage", lite_int8_wo.encode_passages(SAMPLES)),
+                ("raw", lite_int8_wo.encode(SAMPLES)),
+            ):
+                cos = cos_rows(ref_cache[name], np.asarray(emb, dtype=np.float32))
+                mean_c, min_c = float(cos.mean()), float(cos.min())
+                ok = bool(mean_c >= int8_wo_thresh) and (
+                    int8_wo_min_thresh is None or bool(min_c >= float(int8_wo_min_thresh))
+                )
+                all_ok = all_ok and ok
+                min_note = f", min>={float(int8_wo_min_thresh)}" if int8_wo_min_thresh is not None else ""
+                print(
+                    f"  [{name}:{prec_key}] cos mean={mean_c:.6f} min={min_c:.6f} "
+                    f"{'OK ' if ok else 'NG '} (閾値 mean>={int8_wo_thresh}{min_note})"
+                )
+        else:
+            print(f"  [{prec_key}] NG: lite_config.json に記録されていますが {int8_wo_path} が存在しません")
+            all_ok = False
+
+    int8_full_name = cfg.get("onnx_int8_full")
+    if int8_full_name:
+        int8_full_path = os.path.join(model_dir, int8_full_name)
+        if os.path.exists(int8_full_path):
+            int8_full_thresh = float(cfg.get("int8_full_cos_threshold") or DEFAULT_INT8_FULL_THRESHOLD)
+            int8_full_min_thresh = cfg.get("int8_full_min_cos_threshold")
+            lite_int8_full = mod.LiteEmbedder(model_dir=model_dir, device="cpu", precision="int8_full")
+            cos = cos_rows(ref_cache["raw"], np.asarray(lite_int8_full.encode(SAMPLES), dtype=np.float32))
+            mean_c, min_c = float(cos.mean()), float(cos.min())
+            ok = bool(mean_c >= int8_full_thresh) and (
+                int8_full_min_thresh is None or bool(min_c >= float(int8_full_min_thresh))
+            )
+            all_ok = all_ok and ok
+            min_note = f", min>={float(int8_full_min_thresh)}" if int8_full_min_thresh is not None else ""
+            print(
+                f"  [raw:int8_full] cos mean={mean_c:.6f} min={min_c:.6f} "
+                f"{'OK ' if ok else 'NG '} (閾値 mean>={int8_full_thresh}{min_note})"
+            )
+        else:
+            print(f"  [int8_full] NG: lite_config.json に記録されていますが {int8_full_path} が存在しません")
+            all_ok = False
+
     # --- 4. オフラインスモーク (HF_HUB_OFFLINE=1・Hub 呼び出し遮断で通常時と一致するか) ---
     print("オフラインスモーク (HF_HUB_OFFLINE=1, Hub 呼び出し遮断):")
     loader_path = find_loader_path(model_dir)
     for mode in ("explicit", "local"):
         try:
             off_emb = run_offline_smoke(model_dir, loader_path, mode)
-            cos = cos_rows(np.asarray(lite_raw_emb, dtype=np.float32), off_emb)
+            cos = cos_rows(np.asarray(lite_default_raw_emb, dtype=np.float32), off_emb)
             ok = bool(np.all(cos >= THRESHOLD))
             all_ok = all_ok and ok
             print(f"  [offline:{mode}] cos min={cos.min():.6f} {'OK ' if ok else 'NG '}")
