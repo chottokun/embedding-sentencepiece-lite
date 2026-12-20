@@ -122,7 +122,7 @@ def _is_wo_name(text: str) -> bool:
 
 
 def _tensor_sha1_fp32(arr: np.ndarray) -> str:
-    return hashlib.sha1(np.ascontiguousarray(arr, dtype=np.float32).tobytes()).hexdigest()
+    return hashlib.sha1(np.ascontiguousarray(arr, dtype=np.float32).tobytes(), usedforsecurity=False).hexdigest()
 
 
 def build_weight_name_map(
