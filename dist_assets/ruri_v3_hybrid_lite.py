@@ -23,6 +23,7 @@
     hits = hybrid.search("ONNX Runtime の INT8 量子化", top_k=2, mode="strict_w80")
 """
 import re
+import unicodedata
 from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
@@ -31,17 +32,30 @@ import numpy as np
 STRICT_TOKEN_PATTERN = re.compile(
     r"[A-Za-z0-9_+#.-]{2,}|[\u30A0-\u30FFー]{2,}|[\u4E00-\u9FFF]{2,}"
 )
+_KANJI_ONLY_PATTERN = re.compile(r"^[\u4E00-\u9FFF]+$")
 
 
 def strict_tokenize(text: str) -> List[str]:
     """BM25 用のノイズ除去済み日本語・英語トークナイザ。
 
-    英数字・記号付き技術語 (2文字以上)、カタカナ連続 (2文字以上)、漢字連続 (2文字以上) のみを抽出し、
-    ASCII 部分は小文字化する。平仮名1文字や助詞による語彙一致ノイズを抑える設計。
+    - Unicode NFKC 正規化により全角英数（例: `５Ｗ１Ｈ` -> `5w1h`）を保持する。
+    - 英数字・記号付き技術語 (2文字以上)、カタカナ連続 (2文字以上)、漢字連続 (2文字以上) を抽出し、
+      ASCII 部分は小文字化する。平仮名1文字や助詞による語彙一致ノイズを抑える。
+    - 3文字以上の漢字複合語は、完全一致トークンを保持しつつ重複 bigram にも展開する
+      （例: `意味変化検出` -> `意味変化検出`, `意味`, `味変`, `変化`, `化検`, `検出`）。
     """
     if not text:
         return []
-    return [m.group(0).lower() for m in STRICT_TOKEN_PATTERN.finditer(text)]
+    normalized = unicodedata.normalize("NFKC", text)
+    tokens: List[str] = []
+    for m in STRICT_TOKEN_PATTERN.finditer(normalized):
+        tok = m.group(0).lower()
+        if _KANJI_ONLY_PATTERN.match(tok) and len(tok) >= 3:
+            tokens.append(tok)
+            tokens.extend(tok[i : i + 2] for i in range(len(tok) - 1))
+        else:
+            tokens.append(tok)
+    return tokens
 
 
 class RuriV3HybridLite:
