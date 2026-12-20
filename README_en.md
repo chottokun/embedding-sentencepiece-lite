@@ -302,11 +302,11 @@ uv run python scripts/verify_tokenizer.py
 Include `onnxscript` and `sentencepiece` required by the PyTorch 2.14+ ONNX exporter:
 ```bash
 # Build ruri-v3 or multilingual-e5-base
-uv run --with "torch" --with "transformers" --with "onnx" --with "onnxscript" --with "onnxconverter-common" --with "sentencepiece" --with "build" --with "huggingface_hub" python scripts/build_and_export.py --model 70m
-uv run --with "torch" --with "transformers" --with "onnx" --with "onnxscript" --with "onnxconverter-common" --with "sentencepiece" --with "build" --with "huggingface_hub" python scripts/build_and_export.py --model e5-base
+uv run --with "torch" --with "transformers" --with "onnx" --with "onnxscript" --with "onnxconverter-common" --with "onnxruntime" --with "sentencepiece" --with "build" --with "huggingface_hub" python scripts/build_and_export.py --model 70m
+uv run --with "torch" --with "transformers" --with "onnx" --with "onnxscript" --with "onnxconverter-common" --with "onnxruntime" --with "sentencepiece" --with "build" --with "huggingface_hub" python scripts/build_and_export.py --model e5-base
 
 # Build embeddinggemma-2 (using latest transformers with embedding_gemma2 support)
-uv run --with "git+https://github.com/huggingface/transformers.git" --with "torch" --with "onnx" --with "onnxscript" --with "onnxconverter-common" --with "sentencepiece" --with "build" --with "huggingface_hub" python scripts/build_and_export.py --model gemma2
+uv run --with "git+https://github.com/huggingface/transformers.git" --with "torch" --with "onnx" --with "onnxscript" --with "onnxconverter-common" --with "onnxruntime" --with "sentencepiece" --with "build" --with "huggingface_hub" python scripts/build_and_export.py --model gemma2
 ```
 
 ### 4. Mathematical Equivalence (FP32 / FP16 Gate) & Offline Smoke Testing
